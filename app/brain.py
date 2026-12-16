@@ -79,12 +79,20 @@ def _gateway_token() -> str:
     return cfg["gateway"]["auth"]["token"]
 
 
+def _messages_with(text: str, system: str, history: list[dict] | None = None) -> list[dict]:
+    """System + prior conversation + new user turn (history capped at 16)."""
+    msgs = [{"role": "system", "content": system}]
+    if history:
+        msgs.extend(history[-16:])
+    msgs.append({"role": "user", "content": text})
+    return msgs
+
+
 async def _stream_model(base: str, key: str, model: str, text: str,
-                        system: str) -> AsyncIterator[str]:
+                        system: str, history: list[dict] | None = None) -> AsyncIterator[str]:
     payload = {
         "model": model, "stream": True,
-        "messages": [{"role": "system", "content": system},
-                     {"role": "user", "content": text}],
+        "messages": _messages_with(text, system, history),
     }
     async with httpx.AsyncClient(timeout=120) as client:
         async with client.stream("POST", f"{base}/chat/completions",
@@ -107,7 +115,7 @@ async def _stream_model(base: str, key: str, model: str, text: str,
                     yield piece
 
 
-async def stream_reply(text: str) -> AsyncIterator[str]:
+async def stream_reply(text: str, history: list[dict] | None = None) -> AsyncIterator[str]:
     """Yield reply deltas. Fast path first; escalate to the gateway agent only
     if the fast model flags AGENT: (checked on the first token before anything
     is spoken — never mid-sentence).
@@ -125,7 +133,7 @@ async def stream_reply(text: str) -> AsyncIterator[str]:
 
     buf = ""
     agent_mode = None  # None = undecided, True/False once known
-    async for piece in _stream_model(FAST_BASE, fast_key, FAST_MODEL, text, SYSTEM_FAST):
+    async for piece in _stream_model(FAST_BASE, fast_key, FAST_MODEL, text, SYSTEM_FAST, history):
         if agent_mode is False:
             yield piece
             continue
@@ -161,9 +169,7 @@ async def _agent_reply_full(text: str) -> str:
             r = client.post(
                 f"{_gateway_base()}/v1/chat/completions",
                 headers={"Authorization": f"Bearer {_gateway_token()}"},
-                json={"model": "openclaw/main", "messages": [
-                    {"role": "system", "content": SYSTEM_VOICE},
-                    {"role": "user", "content": text}]},
+                json={"model": "openclaw/main", "messages": _messages_with(text, SYSTEM_VOICE, history)},
             )
             r.raise_for_status()
             data = r.json()

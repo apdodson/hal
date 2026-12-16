@@ -288,12 +288,17 @@ async function connect() {
         if (state === "listening") log("sys", "🎙 listening…");
         if (state === "speaking") log("sys", "🔊 …");
         break;
+      case "clear":
+        playQueue.length = 0; playAt = audioCtx.currentTime; // stop speaking now
+        clearPartial();
+        break;
       case "partial":
         showPartial(m.text); break;
       case "transcript":
         clearPartial(); log("you", "🧑 " + m.text); break;
       case "reply":
-        log("hal", "🤖 " + m.text); break;
+        log("hal", "🤖 " + m.text);
+        break;
       case "latency":
         if (m.first_audio_ms !== undefined) {
           document.getElementById("fa").textContent = m.first_audio_ms + " ms";
@@ -315,9 +320,13 @@ function showPartial(text) {
 }
 function clearPartial() { if (partialEl) { partialEl.remove(); partialEl = null; } }
 
-// playback: queue binary PCM 16k mono s16le
+// playback: SEQUENCED queue — each buffer schedules after the previous one
+// (talking-over-itself fix), staler buffers dropped on clear
+let playAt = 0;
 function pump() {
   if (!audioCtx) return;
+  const now = audioCtx.currentTime;
+  if (playAt < now - 0.1) playAt = now + 0.02; // queue went stale after clear
   while (playQueue.length) {
     const buf = playQueue.shift();
     const i16 = new Int16Array(buf);
@@ -326,7 +335,9 @@ function pump() {
     const ab = audioCtx.createBuffer(1, f32.length, 16000);
     ab.copyToChannel(f32, 0);
     const src = audioCtx.createBufferSource();
-    src.buffer = ab; src.connect(playSrcGain); src.start();
+    src.buffer = ab; src.connect(playSrcGain);
+    src.start(playAt);
+    playAt += ab.duration;
   }
 }
 setInterval(pump, 60);
