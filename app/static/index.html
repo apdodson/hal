@@ -203,10 +203,13 @@ function frame(t) {
 }
 requestAnimationFrame(frame);
 
-// theme switcher
+// theme switcher — also switches the voice persona (retro theme = KITT)
+const THEME_PERSONA = { hal: "hal", jarvis: "jarvis", retro: "kitt" };
 document.querySelectorAll(".theme-btn").forEach(b => b.addEventListener("click", () => {
   document.querySelectorAll(".theme-btn").forEach(x => x.classList.remove("cur"));
   b.classList.add("cur"); theme = b.dataset.theme;
+  if (ws && ws.readyState === 1)
+    ws.send(JSON.stringify({ type: "persona", persona: THEME_PERSONA[theme] }));
 }));
 
 // ---------- audio: capture + playback + energy -------------------------------
@@ -296,7 +299,11 @@ async function connect() {
   await ensureAudio();
   ws = new WebSocket(`${location.protocol==="https:"?"wss":"ws"}://${location.host}/ws`);
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => { document.getElementById("ptt").disabled = false; };
+  ws.onopen = () => {
+    document.getElementById("ptt").disabled = false;
+    if (ws && ws.readyState === 1)
+      ws.send(JSON.stringify({ type: "persona", persona: THEME_PERSONA[theme] }));
+  };
   ws.onmessage = (ev) => {
     if (ev.data instanceof ArrayBuffer) { playQueue.push(ev.data); return; }
     const m = JSON.parse(ev.data);

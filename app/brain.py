@@ -43,6 +43,20 @@ SYSTEM_VOICE = (
     "spoken prose — this text is read aloud."
 )
 
+# Reply style per voice persona (client pairs persona with visual theme).
+PERSONA_STYLE = {
+    "hal": ("Voice persona: HAL 9000 — calm, soft-spoken, slow, perfectly "
+            "even, polite and courteous, minimal pitch variation, quietly in "
+            "control; measured precise pauses. No exclamation marks, no "
+            "emotion even in tense moments."),
+    "jarvis": ("Voice persona: JARVIS — refined British butler; brisk, "
+               "efficient, articulate, warm-formal, dry understated wit; "
+               "concise, impeccable manners."),
+    "kitt": ("Voice persona: KITT — precise, quick-witted, slightly prim, "
+             "confident and loyal, faintly sardonic good manners; "
+             "retro-tech polish."),
+}
+
 
 def _env_key(name: str) -> str | None:
     """Generic env lookup incl. the workspace .env file (API keys policy)."""
@@ -115,7 +129,8 @@ async def _stream_model(base: str, key: str, model: str, text: str,
                     yield piece
 
 
-async def stream_reply(text: str, history: list[dict] | None = None) -> AsyncIterator[str]:
+async def stream_reply(text: str, history: list[dict] | None = None,
+                       persona: str | None = None) -> AsyncIterator[str]:
     """Yield reply deltas. Fast path first; escalate to the gateway agent only
     if the fast model flags AGENT: (checked on the first token before anything
     is spoken — never mid-sentence).
@@ -133,7 +148,9 @@ async def stream_reply(text: str, history: list[dict] | None = None) -> AsyncIte
 
     buf = ""
     agent_mode = None  # None = undecided, True/False once known
-    async for piece in _stream_model(FAST_BASE, fast_key, FAST_MODEL, text, SYSTEM_FAST, history):
+    system = SYSTEM_FAST + (f"\n{PERSONA_STYLE[persona]}"
+                            if persona in PERSONA_STYLE else "")
+    async for piece in _stream_model(FAST_BASE, fast_key, FAST_MODEL, text, system, history):
         if agent_mode is False:
             yield piece
             continue
@@ -158,10 +175,12 @@ async def stream_reply(text: str, history: list[dict] | None = None) -> AsyncIte
     if agent_mode is True:
         request = buf.lstrip()[len(AGENT_FLAG):].strip() or text
         yield "AGENT_WAIT"
-        yield await _agent_reply_full(request)
+        yield await _agent_reply_full(request, persona)
 
 
-async def _agent_reply_full(text: str) -> str:
+async def _agent_reply_full(text: str, persona: str | None = None) -> str:
+    system = SYSTEM_VOICE + (f"\n{PERSONA_STYLE[persona]}"
+                             if persona in PERSONA_STYLE else "")
     """Full gateway agent turn (tools allowed), returns only the final spoken
     answer — non-streaming so intermediate tool chatter never reaches TTS."""
     def _call() -> str:
@@ -169,7 +188,7 @@ async def _agent_reply_full(text: str) -> str:
             r = client.post(
                 f"{_gateway_base()}/v1/chat/completions",
                 headers={"Authorization": f"Bearer {_gateway_token()}"},
-                json={"model": "openclaw/main", "messages": _messages_with(text, SYSTEM_VOICE, history)},
+                json={"model": "openclaw/main", "messages": _messages_with(text, system, history)},
             )
             r.raise_for_status()
             data = r.json()

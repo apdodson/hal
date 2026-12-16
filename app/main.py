@@ -85,6 +85,7 @@ async def ws_endpoint(ws: WebSocket):
                        is active -> client receives {"type":"clear"} to flush)
                       {"type":"stop"}   end-of-speech
                       {"type":"text","text":...}  typed input (same conversation)
+                      {"type":"persona","persona":"hal|jarvis|kitt"}  voice+style
     server -> client: state / partial / transcript / reply / latency / clear
     """
     await ws.accept()
@@ -93,6 +94,7 @@ async def ws_endpoint(ws: WebSocket):
 
     audio_q: "queue.Queue[bytes | None]" = queue.Queue()
     turn_task: asyncio.Task | None = None
+    persona = "hal"  # voice+style; client sends {"type":"persona",...}
 
     async def _cancel_turn() -> None:
         nonlocal turn_task
@@ -140,10 +142,10 @@ async def ws_endpoint(ws: WebSocket):
         full_reply = ""
         import re
         history = CONVO[-HISTORY_CAP:]
-        async for piece in stream_reply(text, history):
+        async for piece in stream_reply(text, history, persona):
             if piece == "AGENT_WAIT":
                 await ws.send_json({"type": "reply", "index": chunk_i, "text": "One moment."})
-                pcm = await speaker.synthesize("One moment.")
+                pcm = await speaker.synthesize("One moment.", persona)
                 chunk_i += 1
                 await ws.send_bytes(pcm)
                 continue
@@ -159,7 +161,7 @@ async def ws_endpoint(ws: WebSocket):
                     break
                 sent = m.group(1)
                 buf = buf[m.end():]
-                pcm = await speaker.synthesize(sent)
+                pcm = await speaker.synthesize(sent, persona)
                 if first_audio_ms is None:
                     first_audio_ms = int((time.perf_counter() - t1) * 1000)
                     await ws.send_json({"type": "latency", "stt_ms": stt_ms,
@@ -172,7 +174,7 @@ async def ws_endpoint(ws: WebSocket):
             await ws.send_json({"type": "state", "state": state})
             await ws.send_json({"type": "reply_start"})
         if buf.strip():
-            pcm = await speaker.synthesize(buf)
+            pcm = await speaker.synthesize(buf, persona)
             if first_audio_ms is None:
                 first_audio_ms = int((time.perf_counter() - t1) * 1000)
                 await ws.send_json({"type": "latency", "stt_ms": stt_ms,
@@ -220,6 +222,10 @@ async def ws_endpoint(ws: WebSocket):
                 text = (ctrl.get("text") or "").strip()
                 if text:
                     turn_task = asyncio.ensure_future(run_turn(text, 0))
+            elif t == "persona":
+                name = ctrl.get("persona") or "hal"
+                if name in ("hal", "jarvis", "kitt"):
+                    persona = name  # next turns speak + reason in this style
     except WebSocketDisconnect:
         pass
     finally:
