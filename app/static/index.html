@@ -198,8 +198,10 @@ let mediaStream = null, analyser = null, playSrcGain = null, muteGain = null;
 
 async function ensureAudio() {
   if (audioCtx) return;
-  audioCtx = new AudioContext({ sampleRate: 16000 });
-  await audioCtx.audioWorklet.addModule("/static/worklet.js");
+  try { audioCtx = new AudioContext({ sampleRate: 16000 }); }
+  catch (e) { audioCtx = new AudioContext(); } // some mobile browsers reject rate hints
+  try { await audioCtx.audioWorklet.addModule("/static/worklet.js"); }
+  catch (e) { console.warn("worklet unavailable, will use ScriptProcessor", e); }
   playSrcGain = audioCtx.createGain();
   analyser = audioCtx.createAnalyser();
   analyser.fftSize = 256;
@@ -222,29 +224,46 @@ async function startCapture() {
   await audioCtx.resume(); // context may be suspended until first gesture
   mediaStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation:true, noiseSuppression:true } });
   const src = audioCtx.createMediaStreamSource(mediaStream);
-  workletNode = new AudioWorkletNode(audioCtx, "tap");
-  src.connect(workletNode);
-  workletNode.connect(muteGain); // worklet runs; mic never reaches speakers
-  workletNode.port.onmessage = (e) => {
-    const m = e.data;
-    const f32full = (m && m.data instanceof Float32Array) ? m.data : (m instanceof Float32Array ? m : null);
-    if (!f32full) return;
-    const sr = (m && m.sr) ? m.sr : audioCtx.sampleRate;
-    const ratio = Math.max(1, Math.round(sr / 16000));
-    let f32 = f32full;
-    if (ratio > 1) {
-      const out = new Float32Array(Math.floor(f32.length / ratio));
-      for (let i=0;i<out.length;i++) out[i] = f32[i*ratio];
-      f32 = out;
-    }
-      // rms for mic level
-      let s=0; for (let i=0;i<f32.length;i++) s += f32[i]*f32[i];
-      micLevel = lerp(micLevel, Math.min(1, Math.sqrt(s/f32.length)*4), 0.5);
-      // s16le
-      const pcm = new Int16Array(f32.length);
-      for (let i=0;i<f32.length;i++) pcm[i] = Math.max(-32768, Math.min(32767, f32[i]*32767));
-      if (ws && ws.readyState === 1) ws.send(pcm.buffer);
-  };
+  // capture: AudioWorklet where available, ScriptProcessor fallback (universal)
+  let usedWorklet = false;
+  try {
+    workletNode = new AudioWorkletNode(audioCtx, "tap");
+    src.connect(workletNode);
+    workletNode.connect(muteGain); // worklet runs; mic never reaches speakers
+    workletNode.port.onmessage = (e) => handleMicFrame(e.data);
+    usedWorklet = true;
+  } catch (err) {
+    console.warn("AudioWorklet failed (" + err.message + "), using ScriptProcessor");
+  }
+  if (!usedWorklet) {
+    const sp = audioCtx.createScriptProcessor(4096, 1, 1);
+    sp.onaudioprocess = (ev) => {
+      const ch = ev.inputBuffer.getChannelData(0);
+      handleMicFrame({ sr: audioCtx.sampleRate, data: new Float32Array(ch) });
+    };
+    src.connect(sp);
+    sp.connect(muteGain); // muted sink so the processor runs without echo
+    workletNode = sp; // reused by stop logic
+  }
+}
+function handleMicFrame(m) {
+  const f32full = (m && m.data instanceof Float32Array) ? m.data : (m instanceof Float32Array ? m : null);
+  if (!f32full) return;
+  const sr = (m && m.sr) ? m.sr : audioCtx.sampleRate;
+  const ratio = Math.max(1, Math.round(sr / 16000));
+  let f32 = f32full;
+  if (ratio > 1) {
+    const out = new Float32Array(Math.floor(f32.length / ratio));
+    for (let i=0;i<out.length;i++) out[i] = f32[i*ratio];
+    f32 = out;
+  }
+  // rms for mic level
+  let s=0; for (let i=0;i<f32.length;i++) s += f32[i]*f32[i];
+  micLevel = lerp(micLevel, Math.min(1, Math.sqrt(s/f32.length)*4), 0.5);
+  // s16le
+  const pcm = new Int16Array(f32.length);
+  for (let i=0;i<f32.length;i++) pcm[i] = Math.max(-32768, Math.min(32767, f32[i]*32767));
+  if (ws && ws.readyState === 1) ws.send(pcm.buffer);
 }
 
 // ---------- websocket protocol ----------------------------------------------
