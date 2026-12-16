@@ -158,9 +158,74 @@ async def ws_endpoint(ws: WebSocket):
         stt_ms = int((time.perf_counter() - t0) * 1000)
         return text, stt_ms
 
+    async def run_turn(text: str, stt_ms: int = 0):
+        """Shared reply pipeline: transcript -> brain stream -> TTS -> idle."""
+        nonlocal state
+        await ws.send_json({"type": "transcript", "text": text})
+        _remember({"ts": time.time(), "source": "voice", "user": text})
+
+        state = "thinking"
+        await ws.send_json({"type": "state", "state": state})
+        t1 = time.perf_counter()
+
+        # stream the reply: speak each sentence as soon as it exists
+        state = "speaking"
+        first_audio_ms = None
+        think_ms = None
+        chunk_i = 0
+        buf = ""
+        full_reply = ""
+        import re
+        async for piece in stream_reply(text):
+            if piece == "AGENT_WAIT":
+                await ws.send_json({"type": "reply", "index": chunk_i, "text": "One moment."})
+                pcm = await speaker.synthesize("One moment.")
+                chunk_i += 1
+                await ws.send_bytes(pcm)
+                continue
+            full_reply += piece
+            buf += piece
+            if think_ms is None:
+                think_ms = int((time.perf_counter() - t1) * 1000)
+                await ws.send_json({"type": "state", "state": state})
+                await ws.send_json({"type": "reply_start"})
+            while True:
+                m = re.search(r"^(.{40,}?[.!?])(\s|$)", buf, re.S)
+                if not m:
+                    break
+                sent = m.group(1)
+                buf = buf[m.end():]
+                pcm = await speaker.synthesize(sent)
+                if first_audio_ms is None:
+                    first_audio_ms = int((time.perf_counter() - t1) * 1000)
+                    await ws.send_json({"type": "latency", "stt_ms": stt_ms,
+                                        "think_ms": think_ms, "first_audio_ms": first_audio_ms})
+                await ws.send_json({"type": "reply", "index": chunk_i, "text": sent})
+                chunk_i += 1
+                await ws.send_bytes(pcm)
+        if think_ms is None:
+            think_ms = int((time.perf_counter() - t1) * 1000)
+            await ws.send_json({"type": "state", "state": state})
+            await ws.send_json({"type": "reply_start"})
+        if buf.strip():
+            pcm = await speaker.synthesize(buf)
+            if first_audio_ms is None:
+                first_audio_ms = int((time.perf_counter() - t1) * 1000)
+                await ws.send_json({"type": "latency", "stt_ms": stt_ms,
+                                    "think_ms": think_ms, "first_audio_ms": first_audio_ms})
+            await ws.send_json({"type": "reply", "index": chunk_i, "text": buf})
+            await ws.send_bytes(pcm)
+        _remember({"ts": time.time(), "source": "voice", "assistant": full_reply})
+        state = "idle"
+        await ws.send_json({"type": "state", "state": state})
+
     try:
         while True:
             ctrl = json.loads(await ws.receive_text())
+            if ctrl.get("type") == "text":
+                # typed input: skip the audio loop entirely
+                await run_turn(ctrl.get("text", "").strip(), stt_ms=0)
+                continue
             if ctrl.get("type") != "start":
                 continue
             state = "listening"
@@ -172,64 +237,7 @@ async def ws_endpoint(ws: WebSocket):
                 state = "idle"
                 await ws.send_json({"type": "state", "state": state})
                 continue
-            await ws.send_json({"type": "transcript", "text": text})
-            _remember({"ts": time.time(), "source": "voice", "user": text})
-
-            state = "thinking"
-            await ws.send_json({"type": "state", "state": state})
-            t1 = time.perf_counter()
-
-            # stream the reply: speak each sentence as soon as it exists
-            state = "speaking"
-            first_audio_ms = None
-            think_ms = None
-            chunk_i = 0
-            buf = ""
-            full_reply = ""
-            import re
-            async for piece in stream_reply(text):
-                if piece == "AGENT_WAIT":
-                    # capability request: acknowledge instantly, keep the line alive
-                    await ws.send_json({"type": "reply", "index": chunk_i, "text": "One moment."})
-                    pcm = await speaker.synthesize("One moment.")
-                    chunk_i += 1
-                    await ws.send_bytes(pcm)
-                    continue
-                full_reply += piece
-                buf += piece
-                if think_ms is None:
-                    think_ms = int((time.perf_counter() - t1) * 1000)
-                    await ws.send_json({"type": "state", "state": state})
-                    await ws.send_json({"type": "reply_start"})
-                while True:
-                    m = re.search(r"^(.{40,}?[.!?])(\s|$)", buf, re.S)
-                    if not m:
-                        break
-                    sent = m.group(1)
-                    buf = buf[m.end():]
-                    pcm = await speaker.synthesize(sent)
-                    if first_audio_ms is None:
-                        first_audio_ms = int((time.perf_counter() - t1) * 1000)
-                        await ws.send_json({"type": "latency", "stt_ms": stt_ms,
-                                            "think_ms": think_ms, "first_audio_ms": first_audio_ms})
-                    await ws.send_json({"type": "reply", "index": chunk_i, "text": sent})
-                    chunk_i += 1
-                    await ws.send_bytes(pcm)
-            if think_ms is None:  # empty reply edge case
-                think_ms = int((time.perf_counter() - t1) * 1000)
-                await ws.send_json({"type": "state", "state": state})
-                await ws.send_json({"type": "reply_start"})
-            if buf.strip():
-                pcm = await speaker.synthesize(buf)
-                if first_audio_ms is None:
-                    first_audio_ms = int((time.perf_counter() - t1) * 1000)
-                    await ws.send_json({"type": "latency", "stt_ms": stt_ms,
-                                        "think_ms": think_ms, "first_audio_ms": first_audio_ms})
-                await ws.send_json({"type": "reply", "index": chunk_i, "text": buf})
-                await ws.send_bytes(pcm)
-            _remember({"ts": time.time(), "source": "voice", "assistant": full_reply})
-            state = "idle"
-            await ws.send_json({"type": "state", "state": state})
+            await run_turn(text, stt_ms)
     except WebSocketDisconnect:
         return
     except Exception as e:  # keep the socket protocol honest on faults

@@ -316,22 +316,54 @@ setInterval(pump, 60);
 const ptt = document.getElementById("ptt");
 let recording = false;
 ptt.addEventListener("click", async () => {
-  if (!recording) {
-    if (!ws || ws.readyState !== 1) await connect();
-    await startCapture();
-    ws.send(JSON.stringify({type:"start"}));
-    recording = true;
-    ptt.classList.add("rec");
-    ptt.textContent = "⏹ Stop";
-  } else {
+  try {
+    if (!recording) {
+      if (!ws || ws.readyState !== 1) await connect();
+      await startCapture();
+      ws.send(JSON.stringify({type:"start"}));
+      recording = true;
+      ptt.classList.add("rec");
+      ptt.textContent = "⏹ Stop";
+    } else {
+      recording = false;
+      ptt.classList.remove("rec");
+      ptt.textContent = "🎙 Talk";
+      if (workletNode) { workletNode.disconnect(); workletNode = null; }
+      if (mediaStream) { mediaStream.getTracks().forEach(t=>t.stop()); mediaStream = null; }
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify({type:"stop"}));
+    }
+  } catch (err) {
+    console.error(err);
+    log("sys", "⚠️ " + (err && err.message ? err.message : err));
+    if (location.protocol !== "https:") {
+      log("sys", "🔒 Mic needs HTTPS — open the https:// URL of this page.");
+    }
     recording = false;
     ptt.classList.remove("rec");
     ptt.textContent = "🎙 Talk";
-    if (workletNode) { workletNode.disconnect(); workletNode = null; }
-    if (mediaStream) { mediaStream.getTracks().forEach(t=>t.stop()); mediaStream = null; }
-    if (ws && ws.readyState === 1) ws.send(JSON.stringify({type:"stop"}));
   }
 });
+
+// ---------- text fallback (typing works everywhere) --------------------------
+const textInput = document.createElement("div");
+textInput.style.cssText = "display:flex;gap:.5rem;width:min(92vw,560px);margin-bottom:1rem";
+const textIn = document.createElement("input");
+textIn.placeholder = "…or type to HAL";
+textIn.style.cssText = "flex:1;background:#111a2b;border:1px solid #24344d;border-radius:12px;padding:.65rem .9rem;color:#e2e8f0;font-size:.95rem";
+const textBtn = document.createElement("button");
+textBtn.textContent = "Send";
+textInput.append(textIn, textBtn);
+document.getElementById("transcript").before(textInput);
+async function sendText() {
+  const t = textIn.value.trim();
+  if (!t) return;
+  textIn.value = "";
+  if (!ws || ws.readyState !== 1) await connect();
+  log("you", "🧑 " + t);
+  ws.send(JSON.stringify({type:"text", text: t}));
+}
+textBtn.addEventListener("click", sendText);
+textIn.addEventListener("keydown", (e) => { if (e.key === "Enter") sendText(); });
 
 connect();
 </script>
