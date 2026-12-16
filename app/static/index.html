@@ -66,16 +66,31 @@ let state = "idle";
 let micLevel = 0, ttsEnergy = 0;
 let phase = 0;
 
+// Visual state derives from ACTUAL playback audio, not the server's
+// generation state: sequenced playback continues after the server goes idle,
+// and the server says "speaking" before any audio exists. Voice and visuals
+// must pulse together (user: "pulse in sync with the voice").
+let audioActiveUntil = 0; // ms timestamp: recent real audio on the analyser
+function vizState() {
+  const now = performance.now();
+  const pending = audioCtx && playAt > audioCtx.currentTime + 0.05; // scheduled buffers
+  if (now < audioActiveUntil || pending) return "speaking";
+  if (state === "speaking") return "thinking"; // generating, audio not started
+  return state;
+}
+
 function lerp(a,b,t){ return a + (b-a)*t; }
 
 // --- theme 1: HAL 9000 — pulsing red light ----------------------------------
 function drawHAL(t) {
   ctx.clearRect(0,0,S,S);
-  const base = { idle:8, listening:16, thinking:26, speaking:22 }[state];
-  const speed = { idle:0.4, listening:1.2, thinking:3.2, speaking:2.2 }[state];
+  const vs = vizState();
+  const base = { idle:8, listening:16, thinking:26, speaking:22 }[vs];
+  const speed = { idle:0.4, listening:1.2, thinking:3.2, speaking:2.2 }[vs];
   phase += speed * 0.016;
   const pulse = (Math.sin(phase*Math.PI*2)+1)/2; // 0..1
-  const energy = state==="listening" ? micLevel : state==="speaking" ? Math.max(0.25, ttsEnergy) : 0;
+  // no forced floor: the eye's size follows the true voice envelope
+  const energy = vs==="listening" ? micLevel : vs==="speaking" ? ttsEnergy : 0;
   const r = base + pulse*base*0.8 + energy*40;
   const glow = ctx.createRadialGradient(C,C,2, C,C,r*2.4);
   glow.addColorStop(0, `rgba(255,60,40,${0.9})`);
@@ -104,9 +119,10 @@ const LINKS = [];
 for (let i=0;i<NODES;i++) for (let j=i+1;j<NODES;j++) LINKS.push([i,j]);
 function drawJarvis(t) {
   ctx.clearRect(0,0,S,S);
-  const speed = { idle:0.15, listening:0.5, thinking:1.4, speaking:0.9 }[state];
-  const expand = { idle:0.75, listening:1.0, thinking:1.25, speaking:1.05 }[state];
-  const energy = state==="listening" ? micLevel : state==="speaking" ? ttsEnergy : 0;
+  const vs = vizState();
+  const speed = { idle:0.15, listening:0.5, thinking:1.4, speaking:0.9 }[vs];
+  const expand = { idle:0.75, listening:1.0, thinking:1.25, speaking:1.05 }[vs];
+  const energy = vs==="listening" ? micLevel : vs==="speaking" ? ttsEnergy : 0;
   const pos = nodes.map(n => {
     const r = n.r * expand * (1 + energy*0.25) + Math.sin(t*0.001*n.sp + n.s)*12;
     return [C + Math.cos(n.a + t*0.0002*n.sp*speed)*r, C + Math.sin(n.a + t*0.0002*n.sp*speed)*r];
@@ -124,11 +140,11 @@ function drawJarvis(t) {
     }
   }
   for (let i=0;i<NODES;i++) {
-    const active = state!=="idle" && (i % 3 === Math.floor(t/300)%3);
+    const active = vs!=="idle" && (i % 3 === Math.floor(t/300)%3);
     ctx.fillStyle = active ? "rgba(160,230,255,0.95)" : "rgba(80,160,220,0.5)";
     ctx.beginPath(); ctx.arc(pos[i][0],pos[i][1], active?3.2:2.2, 0, Math.PI*2); ctx.fill();
   }
-  if (state !== "idle") {
+  if (vs !== "idle") {
     ctx.strokeStyle = `rgba(80,200,255,${0.15+energy*0.3})`;
     ctx.lineWidth = 1.5;
     ctx.beginPath(); ctx.arc(C,C, 250 - energy*40, 0, Math.PI*2); ctx.stroke();
@@ -147,8 +163,9 @@ function segColor(k) { // k 0..1 bottom→top
 }
 function drawRetro(t) {
   ctx.clearRect(0,0,S,S);
-  const energy = state==="listening" ? micLevel : state==="speaking" ? Math.max(0.12, ttsEnergy) : 0;
-  const idle = state==="idle";
+  const vs = vizState();
+  const energy = vs==="listening" ? micLevel : vs==="speaking" ? ttsEnergy : 0;
+  const idle = vs==="idle";
   const W = 36, GAP = 7, H = 360, X0 = (S - (BAR_COUNT*W + (BAR_COUNT-1)*GAP))/2, Y0 = 150;
   // cabinet
   ctx.fillStyle = "#100c04";
@@ -209,7 +226,7 @@ async function ensureAudio() {
   playSrcGain.connect(audioCtx.destination);
   muteGain = audioCtx.createGain(); muteGain.gain.value = 0;
   muteGain.connect(audioCtx.destination);
-  // energy ticker for visualization
+  // energy ticker for visualization (+ voice-sync window for vizState)
   const buf = new Uint8Array(analyser.frequencyBinCount);
   setInterval(() => {
     if (!analyser) return;
@@ -217,6 +234,7 @@ async function ensureAudio() {
     let peak = 0;
     for (let i=0;i<buf.length;i++) peak = Math.max(peak, Math.abs(buf[i]-128)/128);
     ttsEnergy = lerp(ttsEnergy, peak, 0.4);
+    if (peak > 0.015) audioActiveUntil = performance.now() + 350; // hold over gaps
   }, 50);
 }
 
