@@ -14,7 +14,7 @@
   .meter { display:flex; gap:.4rem; font-variant-numeric:tabular-nums; font-size:.75rem; color:#94a3b8; margin:.4rem 0 1rem; }
   .meter b { color:#4ade80; font-weight:600; }
   .controls { display:flex; gap:.6rem; margin-bottom:1rem; }
-  button { background:#111a2b; color:#93c5fd; border:1px solid #24344d; border-radius:999px; padding:.7rem 1.4rem; font-size:1rem; cursor:pointer; }
+  button { background:#111a2b; color:#93c5fd; border:1px solid #24344d; border-radius:999px; padding:.7rem 1.4rem; font-size:1rem; cursor:pointer; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; touch-action:manipulation; }
   button:disabled { opacity:.45; cursor:default; }
   button.rec { background:#3b0d0d; border-color:#7f1d1d; color:#fca5a5; }
   select { background:#111a2b; color:#93c5fd; border:1px solid #24344d; border-radius:999px; padding:.5rem .9rem; font-size:.9rem; }
@@ -38,7 +38,7 @@
 <div id="stage"><canvas id="viz" width="640" height="640"></canvas></div>
 <div class="meter" id="meter">first-audio <b id="fa">—</b> · stt <b id="stt">—</b> · think <b id="think">—</b></div>
 <div class="controls">
-  <button id="ptt">🎙 Hold to talk</button>
+  <button id="ptt">🎙 Talk</button>
   <button id="hfk" disabled>✋ Hands-free (soon)</button>
   <select id="voiceSel">
     <option value="">voice: default</option>
@@ -312,19 +312,25 @@ function pump() {
 }
 setInterval(pump, 60);
 
-// ---------- push-to-talk ------------------------------------------------------
+// ---------- talk toggle (long-press fights mobile text selection) ----------
 const ptt = document.getElementById("ptt");
-ptt.addEventListener("pointerdown", async () => {
-  if (!ws || ws.readyState !== 1) await connect();
-  ptt.classList.add("rec");
-  await startCapture();
-  ws.send(JSON.stringify({type:"start"}));
-});
-ptt.addEventListener("pointerup", async () => {
-  ptt.classList.remove("rec");
-  if (workletNode) { workletNode.disconnect(); workletNode = null; }
-  if (mediaStream) { mediaStream.getTracks().forEach(t=>t.stop()); mediaStream = null; }
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify({type:"stop"}));
+let recording = false;
+ptt.addEventListener("click", async () => {
+  if (!recording) {
+    if (!ws || ws.readyState !== 1) await connect();
+    await startCapture();
+    ws.send(JSON.stringify({type:"start"}));
+    recording = true;
+    ptt.classList.add("rec");
+    ptt.textContent = "⏹ Stop";
+  } else {
+    recording = false;
+    ptt.classList.remove("rec");
+    ptt.textContent = "🎙 Talk";
+    if (workletNode) { workletNode.disconnect(); workletNode = null; }
+    if (mediaStream) { mediaStream.getTracks().forEach(t=>t.stop()); mediaStream = null; }
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({type:"stop"}));
+  }
 });
 
 connect();
