@@ -1,0 +1,180 @@
+"""Real brain: dual-path.
+
+Fast path (default): direct streaming call to the conversational model on the
+cmaclab rig (GLM-5.3-Flash). Sub-second time-to-first-token; no agent machinery.
+Agent path: full OpenClaw gateway turn (tools, memory, approvals) — used when
+the fast model flags that the request needs real capabilities (calendar,
+files, messages, shell...). Prime directive: no big lags unless the task
+genuinely needs them — so heavy path only on demand.
+
+Credentials: cmaclab key lives in /root/.openclaw/workspace/.env (chmod 600),
+read at call time, never hardcoded. Gateway token likewise from openclaw.json.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+from typing import AsyncIterator
+
+import httpx
+
+_CFG = Path("/root/.openclaw/openclaw.json")
+_ENV = Path("/root/.openclaw/workspace/.env")
+
+FAST_MODEL = "GLM-5.3-Flash"
+FAST_BASE = "https://litellm.cmaclab.com/v1"
+AGENT_FLAG = "AGENT:"  # fast model emits this prefix when tools are needed
+
+SYSTEM_FAST = (
+    "You are H.A.L., a voice-first assistant. Reply conversationally in 2-4 "
+    "short sentences unless asked for detail. No markdown, no emoji, plain "
+    "spoken prose — this text is read aloud. "
+    "If and only if the request needs real capabilities you do not have "
+    "(calendar, files, email, messages, web search, shell, project data), "
+    "reply with exactly 'AGENT:' followed by the user's request — nothing else. "
+    "Never mention this handoff; the user just gets the answer."
+)
+
+SYSTEM_VOICE = (
+    "You are H.A.L., a voice-first assistant. Reply conversationally in 2-4 "
+    "short sentences unless asked for detail. No markdown, no emoji, plain "
+    "spoken prose — this text is read aloud."
+)
+
+
+def _env_key(name: str) -> str | None:
+    """Generic env lookup incl. the workspace .env file (API keys policy)."""
+    if os.environ.get(name):
+        return os.environ[name]
+    if _ENV.exists():
+        for line in _ENV.read_text().splitlines():
+            if line.startswith(f"{name}="):
+                return line.split("=", 1)[1].strip()
+    return None
+
+
+def _fast_key() -> str | None:
+    """cmaclab key: env override first, then openclaw.json litellm provider
+    (the authoritative source on this box; .env does not hold it)."""
+    if os.environ.get("CMACLAB_API_KEY"):
+        return os.environ["CMACLAB_API_KEY"]
+    try:
+        cfg = json.loads(_CFG.read_text())
+        return cfg["models"]["providers"]["litellm"]["apiKey"]
+    except Exception:
+        return None
+
+
+def _gateway_base() -> str:
+    return os.environ.get("OPENCLAW_GATEWAY_URL", "http://127.0.0.1:18789")
+
+
+def _gateway_token() -> str:
+    tok = os.environ.get("OPENCLAW_GATEWAY_TOKEN")
+    if tok:
+        return tok
+    cfg = json.loads(_CFG.read_text())
+    return cfg["gateway"]["auth"]["token"]
+
+
+async def _stream_model(base: str, key: str, model: str, text: str,
+                        system: str) -> AsyncIterator[str]:
+    payload = {
+        "model": model, "stream": True,
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": text}],
+    }
+    async with httpx.AsyncClient(timeout=120) as client:
+        async with client.stream("POST", f"{base}/chat/completions",
+                                 headers={"Authorization": f"Bearer {key}"},
+                                 json=payload) as r:
+            r.raise_for_status()
+            async for line in r.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                delta = (obj.get("choices") or [{}])[0].get("delta", {})
+                piece = delta.get("content")
+                if piece:
+                    yield piece
+
+
+async def stream_reply(text: str) -> AsyncIterator[str]:
+    """Yield reply deltas. Fast path first; escalate to the gateway agent only
+    if the fast model flags AGENT: (checked on the first token before anything
+    is spoken — never mid-sentence).
+
+    Escalation protocol: yields the literal piece AGENT_WAIT first (caller may
+    speak a short acknowledgement), then the agent's final answer as one piece
+    (non-streaming: the streaming surface leaks tool chatter, the final
+    content does not)."""
+    fast_key = _fast_key()
+    if not fast_key:
+        # no fast path configured: straight to the agent
+        yield "AGENT_WAIT"
+        yield await _agent_reply_full(text)
+        return
+
+    buf = ""
+    agent_mode = None  # None = undecided, True/False once known
+    async for piece in _stream_model(FAST_BASE, fast_key, FAST_MODEL, text, SYSTEM_FAST):
+        if agent_mode is False:
+            yield piece
+            continue
+        buf += piece
+        if agent_mode is None:
+            head = buf.lstrip()
+            if head.upper().startswith(AGENT_FLAG):
+                agent_mode = True
+                break
+            # decided normal once we have enough text that cannot be AGENT:
+            if len(head) >= len(AGENT_FLAG) + 1:
+                agent_mode = False
+                yield buf
+                continue
+    if agent_mode is None:
+        # short reply that never disambiguated: decide on the whole text
+        if buf.lstrip().upper().startswith(AGENT_FLAG):
+            agent_mode = True
+        else:
+            agent_mode = False
+            yield buf
+    if agent_mode is True:
+        request = buf.lstrip()[len(AGENT_FLAG):].strip() or text
+        yield "AGENT_WAIT"
+        yield await _agent_reply_full(request)
+
+
+async def _agent_reply_full(text: str) -> str:
+    """Full gateway agent turn (tools allowed), returns only the final spoken
+    answer — non-streaming so intermediate tool chatter never reaches TTS."""
+    def _call() -> str:
+        with httpx.Client(timeout=180) as client:
+            r = client.post(
+                f"{_gateway_base()}/v1/chat/completions",
+                headers={"Authorization": f"Bearer {_gateway_token()}"},
+                json={"model": "openclaw/main", "messages": [
+                    {"role": "system", "content": SYSTEM_VOICE},
+                    {"role": "user", "content": text}]},
+            )
+            r.raise_for_status()
+            data = r.json()
+        return (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+
+    return await asyncio.to_thread(_call)
+
+
+async def generate_reply(text: str) -> str:
+    """Non-streaming fallback (tests / offline debugging)."""
+    parts: list[str] = []
+    async for p in stream_reply(text):
+        parts.append(p)
+    return "".join(parts).strip()

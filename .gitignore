@@ -1,0 +1,5 @@
+venv/
+data/voices/
+data/sessions.jsonl
+__pycache__/
+*.pyc

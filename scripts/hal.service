@@ -1,0 +1,12 @@
+[Unit]
+Description=H.A.L. voice client (tailnet-only)
+After=network.target
+
+[Service]
+ExecStart=/opt/hal/scripts/run.sh
+WorkingDirectory=/opt/hal
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
