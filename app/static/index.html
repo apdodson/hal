@@ -33,7 +33,7 @@
 <div class="themes">
   <button class="theme-btn cur" data-theme="hal">🔴 HAL 9000</button>
   <button class="theme-btn" data-theme="jarvis">🕸 Jarvis</button>
-  <button class="theme-btn" data-theme="retro">📻 Retro</button>
+  <button class="theme-btn" data-theme="retro">📻 Retro EQ</button>
 </div>
 <div id="stage"><canvas id="viz" width="640" height="640"></canvas></div>
 <div class="meter" id="meter">first-audio <b id="fa">—</b> · stt <b id="stt">—</b> · think <b id="think">—</b></div>
@@ -135,43 +135,48 @@ function drawJarvis(t) {
   }
 }
 
-// --- theme 3: retro speaker — VU meters -------------------------------------
+// --- theme 3: retro — segmented LED spectrum (colour-gradient EQ) ----------
+// 13 bars, stacked segments lit bottom-up, colour ramp purple→orange→yellow
+// →green→teal per user's reference image; falling white peak caps.
+const BAR_COUNT = 13, SEG_MAX = 12;
+const SEG_COLORS = ["#8a3ffc", "#b4552d", "#e08e2b", "#f2c12e", "#a3c14a", "#4ecb57", "#22c1a5", "#1fd3e0"];
+const barE = Array(BAR_COUNT).fill(0);
+const barPeak = Array(BAR_COUNT).fill(0);
+function segColor(k) { // k 0..1 bottom→top
+  return SEG_COLORS[Math.min(SEG_COLORS.length - 1, Math.floor(k * SEG_COLORS.length))];
+}
 function drawRetro(t) {
   ctx.clearRect(0,0,S,S);
-  const energy = state==="listening" ? micLevel : state==="speaking" ? Math.max(0.15,ttsEnergy) : 0;
+  const energy = state==="listening" ? micLevel : state==="speaking" ? Math.max(0.12, ttsEnergy) : 0;
+  const idle = state==="idle";
+  const W = 36, GAP = 7, H = 360, X0 = (S - (BAR_COUNT*W + (BAR_COUNT-1)*GAP))/2, Y0 = 150;
   // cabinet
-  ctx.fillStyle = "#131007";
-  roundRect(70, 130, 500, 380, 24); ctx.fill();
-  ctx.strokeStyle = "#3d3512"; ctx.lineWidth = 4; roundRect(70,130,500,380,24); ctx.stroke();
-  // three meters: bass, volume, treble (fake band split off the single level)
-  const bands = [["BASS", 190, 0.8], ["VOLUME", 320, 1.0], ["TREBLE", 450, 0.55]];
-  for (const [label, cy, gain] of bands) {
-    // needle arc
-    ctx.strokeStyle = "#2a2410"; ctx.lineWidth = 10;
-    ctx.beginPath(); ctx.arc(C, cy+90, 130, Math.PI*1.15, Math.PI*1.85); ctx.stroke();
-    // ticks
-    ctx.strokeStyle = "#5a4d1e"; ctx.lineWidth = 2;
-    for (let k=0;k<=10;k++) {
-      const a = Math.PI*1.15 + (Math.PI*0.7)*(k/10);
-      const x1 = C + Math.cos(a)*118, y1 = cy+90 + Math.sin(a)*118;
-      const x2 = C + Math.cos(a)*128, y2 = cy+90 + Math.sin(a)*128;
-      ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+  ctx.fillStyle = "#100c04";
+  roundRect(X0-26, Y0-26, BAR_COUNT*W + (BAR_COUNT-1)*GAP + 52, H + 64, 20); ctx.fill();
+  ctx.strokeStyle = "#3a2f10"; ctx.lineWidth = 4;
+  roundRect(X0-26, Y0-26, BAR_COUNT*W + (BAR_COUNT-1)*GAP + 52, H + 64, 20); ctx.stroke();
+  const segH = (H - 24) / SEG_MAX, segW = W - 6;
+  for (let b=0; b<BAR_COUNT; b++) {
+    const center = 1 - Math.abs(b - (BAR_COUNT-1)/2) / ((BAR_COUNT-1)/2); // 1 mid, 0 edge
+    const wob = idle ? 0.05 + 0.05*Math.abs(Math.sin(t*0.0012 + b*0.9)) : 0;
+    const target = Math.min(1, energy*(0.45 + 0.55*center) + wob*(0.25 + 0.75*center) + 0.04);
+    barE[b] = lerp(barE[b], target, target > barE[b] ? 0.5 : 0.12); // snap up, fall slow
+    const bx = X0 + b*(W+GAP);
+    const lit = Math.round(barE[b] * SEG_MAX);
+    for (let s2=0; s2<SEG_MAX; s2++) {
+      const y = Y0 + H - 12 - (s2+1)*segH;
+      ctx.fillStyle = (s2 < lit) ? segColor(s2/SEG_MAX) : "rgba(255,255,255,0.055)";
+      roundRect(bx+3, y, segW, segH-4, 3); ctx.fill();
     }
-    // needle with smoothing per band
-    const k = bandKey(label);
-    bandVal[k] = lerp(bandVal[k], Math.min(1, energy*gain + (state==="thinking"?0.4*gain:0)), 0.2);
-    const a = Math.PI*1.15 + Math.PI*0.7*bandVal[k];
-    ctx.strokeStyle = "#ffb020"; ctx.lineWidth = 3;
-    ctx.beginPath(); ctx.moveTo(C, cy+90); ctx.lineTo(C + Math.cos(a)*122, cy+90 + Math.sin(a)*122); ctx.stroke();
-    ctx.fillStyle = "#9c8a3d"; ctx.font = "600 16px system-ui"; ctx.textAlign = "center";
-    ctx.fillText(label, C, cy-40);
+    // falling peak cap
+    barPeak[b] = Math.max(barPeak[b] - 0.007, barE[b]);
+    if (barPeak[b] > 0.03) {
+      const py = Y0 + H - 12 - barPeak[b]*(H-24);
+      ctx.fillStyle = "rgba(255,255,255,0.8)";
+      roundRect(bx+3, py-4, segW, 3, 2); ctx.fill();
+    }
   }
-  // cloth grille dots
-  ctx.fillStyle = "rgba(200,180,90,0.08)";
-  for (let y=500; y<560; y+=12) for (let x=110; x<540; x+=12) { ctx.beginPath(); ctx.arc(x,y,1.5,0,Math.PI*2); ctx.fill(); }
 }
-const bandVal = { BASS:0, VOLUME:0, TREBLE:0 };
-function bandKey(label){ return label; }
 function roundRect(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
 
 // ---------- main loop --------------------------------------------------------
