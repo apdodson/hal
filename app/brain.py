@@ -134,21 +134,65 @@ async def _stream_model(base: str, key: str, model: str, text: str,
                     yield piece
 
 
+async def _openclaw_direct(text: str, persona: str | None = None,
+                           history: list[dict] | None = None,
+                           session_key: str | None = None) -> str:
+    """openclaw backend: every voice/typed turn IS an OpenClaw agent turn.
+
+    Runs in the gateway agent with full tools + memory, landing in a persistent
+    visible session (x-openclaw-session-key) — the same conversation continues
+    from the web UI, Telegram, or any other client. Persona style rides on top;
+    skill/tool chatter never reaches TTS (non-streaming surface).
+    """
+    system = SYSTEM_VOICE + (f"\n{PERSONA_STYLE[persona]}"
+                             if persona in PERSONA_STYLE else "")
+    headers = {"Authorization": f"Bearer {_gateway_token()}"}
+    if session_key:
+        headers["x-openclaw-session-key"] = session_key
+
+    def _call() -> str:
+        with httpx.Client(timeout=180) as client:
+            r = client.post(
+                f"{_gateway_base()}/v1/chat/completions",
+                headers=headers,
+                # NOTE: no local history — the routed OpenClaw session owns the
+                # conversation (its own memory + context); prepending HAL's
+                # CONVO copy would duplicate every turn in the agent context.
+                json={"model": "openclaw/main",
+                      "messages": _messages_with(text, system, None)},
+            )
+            r.raise_for_status()
+            data = r.json()
+        return (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+
+    return await asyncio.to_thread(_call)
+
+
 async def stream_reply(text: str, history: list[dict] | None = None,
-                       persona: str | None = None) -> AsyncIterator[str]:
-    """Yield reply deltas. Fast path first; escalate to the gateway agent only
-    if the fast model flags AGENT: (checked on the first token before anything
-    is spoken — never mid-sentence).
+                       persona: str | None = None,
+                       backend: str = "builtin",
+                       session_key: str | None = None) -> AsyncIterator[str]:
+    """Yield reply deltas.
+
+    backend="openclaw": every turn is a real OpenClaw agent turn in the routed
+    session — the full answer arrives as one piece (non-streaming: tool chatter
+    never reaches TTS).
+    backend="builtin": fast path first; escalate to the gateway agent only if
+    the fast model flags AGENT: (checked on the first token before anything is
+    spoken — never mid-sentence).
 
     Escalation protocol: yields the literal piece AGENT_WAIT first (caller may
-    speak a short acknowledgement), then the agent's final answer as one piece
-    (non-streaming: the streaming surface leaks tool chatter, the final
-    content does not)."""
+    speak a short acknowledgement), then the final answer as one piece."""
+    if backend == "openclaw":
+        yield "AGENT_WAIT"
+        yield await _openclaw_direct(text, persona, history, session_key)
+        return
+
     fast_key = _fast_key()
     if not fast_key:
         # no fast path configured: straight to the escalation brain
         yield "AGENT_WAIT"
-        yield await _agent_reply_full(text, persona, history)
+        yield await _agent_reply_full(text, persona, history, session_key)
         return
 
     buf = ""
@@ -180,11 +224,12 @@ async def stream_reply(text: str, history: list[dict] | None = None,
     if agent_mode is True:
         request = buf.lstrip()[len(AGENT_FLAG):].strip() or text
         yield "AGENT_WAIT"
-        yield await _agent_reply_full(request, persona, history)
+        yield await _agent_reply_full(request, persona, history, session_key)
 
 
 async def _agent_reply_full(text: str, persona: str | None = None,
-                            history: list[dict] | None = None) -> str:
+                            history: list[dict] | None = None,
+                            session_key: str | None = None) -> str:
     """Escalation brain: ergo on cmaclab (agentic reasoner).
 
     Two-stage answer: ergo reasons (reasoning_content, discarded) then answers
@@ -209,6 +254,9 @@ async def _agent_reply_full(text: str, persona: str | None = None,
         return (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
 
     def _gateway() -> str:
+        headers = {"Authorization": f"Bearer {_gateway_token()}"}
+        if session_key:
+            headers["x-openclaw-session-key"] = session_key
         with httpx.Client(timeout=180) as client:
             r = client.post(
                 f"{_gateway_base()}/v1/chat/completions",

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import queue
 import time
 from pathlib import Path
@@ -133,6 +134,9 @@ async def ws_endpoint(ws: WebSocket):
     audio_q: "queue.Queue[bytes | None]" = queue.Queue()
     turn_task: asyncio.Task | None = None
     persona = "hal"  # voice+style; client sends {"type":"persona",...}
+    # BYO backend: env default, per-connection override via {"type":"backend"}
+    backend = os.environ.get("HAL_BACKEND", "builtin")  # builtin | openclaw
+    session_key = os.environ.get("HAL_SESSION_KEY", "")  # e.g. agent:main:hal-voice
 
     async def _cancel_turn() -> None:
         nonlocal turn_task
@@ -183,7 +187,9 @@ async def ws_endpoint(ws: WebSocket):
         # to CONVO above, so slicing [-HISTORY_CAP:] made the brain receive the
         # turn twice (history[-1] + text) — the "your message arrived twice" bug.
         history = CONVO[-HISTORY_CAP-1:-1]
-        async for piece in stream_reply(text, history, persona):
+        async for piece in stream_reply(text, history, persona,
+                                        backend=backend,
+                                        session_key=session_key):
             if piece == "AGENT_WAIT":
                 await ws.send_json({"type": "reply", "index": chunk_i, "text": "One moment."})
                 pcm = await speaker.synthesize("One moment.", persona)
@@ -292,6 +298,18 @@ async def ws_endpoint(ws: WebSocket):
                 name = ctrl.get("persona") or "hal"
                 if name in ("hal", "jarvis", "kitt"):
                     persona = name  # next turns speak + reason in this style
+            elif t == "backend":
+                # per-connection brain switch: builtin (HAL's own escalation
+                # chain) or openclaw (every turn = a real agent turn in the
+                # routed session, tools+memory, visible everywhere)
+                b = ctrl.get("backend") or "builtin"
+                if b in ("builtin", "openclaw"):
+                    backend = b
+                    session_key = (ctrl.get("session_key") or session_key or
+                                   os.environ.get("HAL_SESSION_KEY", ""))
+                    await ws.send_json({"type": "state", "state": "idle",
+                                        "backend": backend,
+                                        "session_key": session_key or None})
     except WebSocketDisconnect:
         pass
     finally:
