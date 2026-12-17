@@ -37,6 +37,9 @@ logger = logging.getLogger("hal")
 transcriber = Transcriber()
 speaker = Speaker()
 
+import logging
+logger = logging.getLogger("hal.main")
+
 app = FastAPI(title="HAL", version="0.3.2")
 
 SESSION_LOG_PATH = HERE / "data" / "sessions.jsonl"
@@ -220,6 +223,19 @@ async def ws_endpoint(ws: WebSocket):
             except Exception:
                 pass
 
+    async def typed_turn(text: str) -> None:
+        """Typed input with the same error surfacing as voice turns."""
+        try:
+            await run_turn(text, 0)
+        except Exception as e:
+            logger.exception("typed_turn failed")
+            state = "idle"
+            try:
+                await ws.send_json({"type": "state", "state": state})
+                await ws.send_json({"type": "error", "message": f"turn failed: {e}"})
+            except Exception:
+                pass
+
     try:
         while True:
             msg = await ws.receive()
@@ -246,7 +262,7 @@ async def ws_endpoint(ws: WebSocket):
                 await _cancel_turn()
                 text = (ctrl.get("text") or "").strip()
                 if text:
-                    turn_task = asyncio.ensure_future(run_turn(text, 0))
+                    turn_task = asyncio.ensure_future(typed_turn(text))
             elif t == "persona":
                 name = ctrl.get("persona") or "hal"
                 if name in ("hal", "jarvis", "kitt"):

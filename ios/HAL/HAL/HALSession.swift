@@ -75,10 +75,22 @@ final class HALSession: NSObject, URLSessionDelegate, ObservableObject {
                 self.partial = nil
                 self.transcript.append(.init(who: "you", text: t))
             case .reply(let idx, let t):
+                // de-dup: server streams per-sentence replies; the same sentence
+                // may be re-sent after reconnects, and iOS voices each reply
+                // buffer once — render strictly once per (index, text).
                 let key = "\(idx)|\(t)"
-                guard !self.seenReplies.contains(key) else { return }
-                self.seenReplies.insert(key)
-                self.transcript.append(.init(who: "hal", text: t))
+                guard !seenReplies.contains(key) else { return }
+                seenReplies.insert(key)
+                // if the server sends the full reply as one message with an
+                // index we've already seen the tail of, don't append partials
+                if let last = transcript.last, last.who == "hal", t.hasPrefix(last.text) {
+                    transcript[transcript.count - 1] = .init(who: "hal", text: t)
+                } else if let last = transcript.last, last.who == "hal",
+                          last.text.hasPrefix(t) {
+                    return  // stale shorter duplicate of what we already show
+                } else {
+                    transcript.append(.init(who: "hal", text: t))
+                }
             case .latency(let stt, let think, let fa):
                 self.latency = .init(stt: stt, think: think, firstAudio: fa)
             case .clear:
@@ -101,6 +113,10 @@ final class HALSession: NSObject, URLSessionDelegate, ObservableObject {
             connect()
             do {
                 try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+                // voiceChat mode enables Apple's echo cancellation — without it
+                // the mic re-captures the speaker and the server hears HAL's
+                // own reply as a new prompt (the "duplicate" mechanism).
+                try AVAudioSession.sharedInstance().setPreferredSampleRate(48000)
                 try AVAudioSession.sharedInstance().setActive(true)
                 try engine.startCapture()
                 send(.start)
