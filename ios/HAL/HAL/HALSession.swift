@@ -4,7 +4,7 @@
 import Foundation
 import Combine
 
-final class HALSession: ObservableObject {
+final class HALSession: NSObject, URLSessionDelegate, ObservableObject {
     @Published var state = "idle"                  // idle|listening|thinking|speaking
     @Published var transcript: [TranscriptLine] = []
     @Published var partial: String?
@@ -34,7 +34,9 @@ final class HALSession: ObservableObject {
     func connect() {
         guard session == nil else { return }
         let url = URL(string: "wss://openclaw-kal.tail0defa1.ts.net:8310/ws")!
-        let s = URLSession(configuration: .default)
+        // delegate: accept the server's self-signed cert (tailnet-only personal
+        // build). TODO before any public release: pin the cert's public key.
+        let s = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
         let task = s.webSocketTask(with: url)
         session = task
         task.resume()
@@ -125,10 +127,22 @@ final class HALSession: ObservableObject {
         send(.persona(p.rawValue))
     }
 
+    // MARK: TLS — trust the self-signed HAL server cert (personal build only)
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+
     func newConversation() {
         var req = URLRequest(url: URL(string: "https://openclaw-kal.tail0defa1.ts.net:8310/reset")!)
         req.httpMethod = "POST"
-        URLSession.shared.dataTask(with: req).resume()
+        URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+            .dataTask(with: req).resume()
         transcript.removeAll()
         seenReplies.removeAll()
         transcript.append(.init(who: "sys", text: "🧹 fresh conversation"))
