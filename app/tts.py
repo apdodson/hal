@@ -39,10 +39,13 @@ PERSONAS: dict[str, dict] = {
         "sentence_silence": 0.28,
     },
     "kitt": {
-        "voice": "en_US-ryan-high",
-        # quick-witted, precise, brighter timbre from the high-quality model
-        "length_scale": 0.92, "noise_scale": 0.8, "noise_w_scale": 0.75,
-        "sentence_silence": 0.22,
+        # libritts_r speaker 329 (user-picked): mid-high American male; shaped
+        # toward the stage/Mid-Atlantic profile (see _character_pass)
+        "voice": "en_US-libritts_r-medium",
+        "speaker_id": "329",
+        # measured, clipped stage rhythm (was 0.92 quick-witted)
+        "length_scale": 1.05, "noise_scale": 0.75, "noise_w_scale": 0.7,
+        "sentence_silence": 0.3,
     },
 }
 DEFAULT_PERSONA = "hal"
@@ -53,16 +56,19 @@ _MAX_LOADED_VOICES = 2  # box is RAM-tight: whisper + 3 piper models = swap
 
 def _get_voice(persona: str):
     from piper_tts import PiperVoice
-    if persona not in _VOICE_CACHE:
-        # evict least-recently-used persona voice if at capacity
+    # cache key = voice FILE (not persona): hal + kitt share the libritts_r
+    # bank (different speaker_ids) — one 78MB model in RAM instead of two
+    vname = PERSONAS[persona]["voice"]
+    if vname not in _VOICE_CACHE:
+        # evict least-recently-used voice if at capacity
         if len(_VOICE_CACHE) >= _MAX_LOADED_VOICES:
             oldest = next(iter(_VOICE_CACHE))
             _VOICE_CACHE.pop(oldest, None)
-        path = _VOICES_DIR / (PERSONAS[persona]["voice"] + ".onnx")
+        path = _VOICES_DIR / (vname + ".onnx")
         if not path.exists():
             raise RuntimeError(f"piper voice missing: {path}. Run scripts/setup_voice.sh")
-        _VOICE_CACHE[persona] = PiperVoice.load(str(path))
-    return _VOICE_CACHE[persona]
+        _VOICE_CACHE[vname] = PiperVoice.load(str(path))
+    return _VOICE_CACHE[vname]
 
 def _resample_16k(pcm_s16le: bytes, sr_in: int, sr_out: int = 16000) -> bytes:
     """High-quality resample (numpy linear interp) + edge fades.
@@ -128,10 +134,21 @@ def _character_pass(pcm: bytes, persona: str) -> bytes:
             y[i] = acc
         x = 0.92 * x + 0.08 * y  # subtle darkness blend, keep clarity
     elif persona == "kitt":
-        # faint '80s digital sheen: soft clip + gentle 8k-ish buzz presence
-        x = np.tanh(x * 1.25) / np.tanh(1.25)
-        # subtle high sheen via 2nd-order harmonic (quantisation-era colour)
-        x = 0.94 * x + 0.06 * np.tanh(2.2 * x) * 0.5
+        # stage/Mid-Atlantic shaping (user-approved audition DSP):
+        # crisp consonants + bright nasal presence + light '80s sheen
+        y = np.copy(x)
+        y[1:] = x[1:] - 0.38 * x[:-1]          # consonant crispness (pre-emph)
+        x = 0.72 * x + 0.28 * y
+        def _lpf(sig, fc):
+            a = np.exp(-2 * np.pi * fc / sr)
+            out = np.zeros_like(sig); acc = 0.0
+            for i, v in enumerate(sig):
+                acc += a * (v - acc); out[i] = acc
+            return out
+        band = _lpf(x, 3800) - _lpf(x, 2200)   # 2.2-3.8kHz presence band
+        x = x + 0.55 * band                    # nasal brightness
+        x = np.tanh(x * 1.12) / np.tanh(1.12)  # light soft-clip sheen
+        x = 0.96 * x + 0.04 * np.tanh(2.0 * x) * 0.5
     elif persona == "jarvis":
         # crisp presence lift: pre-emphasis (high-shelf)
         y = np.copy(x)
