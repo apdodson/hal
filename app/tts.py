@@ -46,11 +46,16 @@ PERSONAS: dict[str, dict] = {
 DEFAULT_PERSONA = "hal"
 
 _VOICE_CACHE: dict[str, object] = {}
+_MAX_LOADED_VOICES = 2  # box is RAM-tight: whisper + 3 piper models = swap
 
 
 def _get_voice(persona: str):
     from piper_tts import PiperVoice
     if persona not in _VOICE_CACHE:
+        # evict least-recently-used persona voice if at capacity
+        if len(_VOICE_CACHE) >= _MAX_LOADED_VOICES:
+            oldest = next(iter(_VOICE_CACHE))
+            _VOICE_CACHE.pop(oldest, None)
         path = _VOICES_DIR / (PERSONAS[persona]["voice"] + ".onnx")
         if not path.exists():
             raise RuntimeError(f"piper voice missing: {path}. Run scripts/setup_voice.sh")
