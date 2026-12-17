@@ -77,7 +77,10 @@ def healthz():
 
 @app.get("/")
 def index():
-    return FileResponse(STATIC / "index.html")
+    # no-cache: an old cached page renders every event twice (old JS + new JS
+    # handlers, or a zombie socket) — this class of bug must never come back
+    return FileResponse(STATIC / "index.html", headers={
+        "Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"})
 
 
 @app.websocket("/ws")

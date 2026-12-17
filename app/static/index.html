@@ -28,12 +28,12 @@
 </style>
 </head>
 <body>
-<h1>H · A · L</h1>
+<h1>H · A · L <span id="ver" style="font-size:.6rem;letter-spacing:.15em;color:#5a7290;vertical-align:middle"></span></h1>
 <div class="sub">hands-free agent link · v0 · conversation speed is the product</div>
 <div class="themes">
   <button class="theme-btn cur" data-theme="hal">🔴 HAL 9000</button>
   <button class="theme-btn" data-theme="jarvis">🕸 Jarvis</button>
-  <button class="theme-btn" data-theme="retro">📻 Retro EQ</button>
+  <button class="theme-btn" data-theme="retro">📻 KITT</button>
 </div>
 <div id="stage"><canvas id="viz" width="640" height="640"></canvas></div>
 <div class="meter" id="meter">first-audio <b id="fa">—</b> · stt <b id="stt">—</b> · think <b id="think">—</b></div>
@@ -151,46 +151,54 @@ function drawJarvis(t) {
   }
 }
 
-// --- theme 3: retro — segmented LED spectrum (colour-gradient EQ) ----------
-// 13 bars, stacked segments lit bottom-up, colour ramp purple→orange→yellow
-// →green→teal per user's reference image; falling white peak caps.
-const BAR_COUNT = 13, SEG_MAX = 12;
-const SEG_COLORS = ["#8a3ffc", "#b4552d", "#e08e2b", "#f2c12e", "#a3c14a", "#4ecb57", "#22c1a5", "#1fd3e0"];
-const barE = Array(BAR_COUNT).fill(0);
-const barPeak = Array(BAR_COUNT).fill(0);
-function segColor(k) { // k 0..1 bottom→top
-  return SEG_COLORS[Math.min(SEG_COLORS.length - 1, Math.floor(k * SEG_COLORS.length))];
-}
+// --- theme 3: KITT voicebox — twin rows of red scanner segments ------------
+// Per the user's KITT voicebox reference: two horizontal rows of square red
+// LEDs; a sweep position ping-pongs left↔right with a brightness trail, and
+// voice energy drives intensity + sweep speed. Red core → amber falloff.
+const KITT_N = 26;
+const kittE = Array(KITT_N).fill(0);
+let kittSweep = 0, kittDir = 1;
 function drawRetro(t) {
   ctx.clearRect(0,0,S,S);
   const vs = vizState();
   const energy = vs==="listening" ? micLevel : vs==="speaking" ? ttsEnergy : 0;
   const idle = vs==="idle";
-  const W = 36, GAP = 7, H = 360, X0 = (S - (BAR_COUNT*W + (BAR_COUNT-1)*GAP))/2, Y0 = 150;
-  // cabinet
-  ctx.fillStyle = "#100c04";
-  roundRect(X0-26, Y0-26, BAR_COUNT*W + (BAR_COUNT-1)*GAP + 52, H + 64, 20); ctx.fill();
-  ctx.strokeStyle = "#3a2f10"; ctx.lineWidth = 4;
-  roundRect(X0-26, Y0-26, BAR_COUNT*W + (BAR_COUNT-1)*GAP + 52, H + 64, 20); ctx.stroke();
-  const segH = (H - 24) / SEG_MAX, segW = W - 6;
-  for (let b=0; b<BAR_COUNT; b++) {
-    const center = 1 - Math.abs(b - (BAR_COUNT-1)/2) / ((BAR_COUNT-1)/2); // 1 mid, 0 edge
-    const wob = idle ? 0.05 + 0.05*Math.abs(Math.sin(t*0.0012 + b*0.9)) : 0;
-    const target = Math.min(1, energy*(0.45 + 0.55*center) + wob*(0.25 + 0.75*center) + 0.04);
-    barE[b] = lerp(barE[b], target, target > barE[b] ? 0.5 : 0.12); // snap up, fall slow
-    const bx = X0 + b*(W+GAP);
-    const lit = Math.round(barE[b] * SEG_MAX);
-    for (let s2=0; s2<SEG_MAX; s2++) {
-      const y = Y0 + H - 12 - (s2+1)*segH;
-      ctx.fillStyle = (s2 < lit) ? segColor(s2/SEG_MAX) : "rgba(255,255,255,0.055)";
-      roundRect(bx+3, y, segW, segH-4, 3); ctx.fill();
-    }
-    // falling peak cap
-    barPeak[b] = Math.max(barPeak[b] - 0.007, barE[b]);
-    if (barPeak[b] > 0.03) {
-      const py = Y0 + H - 12 - barPeak[b]*(H-24);
-      ctx.fillStyle = "rgba(255,255,255,0.8)";
-      roundRect(bx+3, py-4, segW, 3, 2); ctx.fill();
+  const segW = 16, segH = 22, GAP = 6, ROWS = 2, VGAP = 18;
+  const W = KITT_N*segW + (KITT_N-1)*GAP;
+  const X0 = (S - W)/2, Y0 = (S - (ROWS*segH + VGAP))/2 + 20;
+  // cabinet + bezel
+  ctx.fillStyle = "#0a0a0c";
+  roundRect(X0-30, Y0-30, W+60, ROWS*segH + VGAP + 60, 14); ctx.fill();
+  ctx.strokeStyle = "#57131b"; ctx.lineWidth = 4;
+  roundRect(X0-30, Y0-30, W+60, ROWS*segH + VGAP + 60, 14); ctx.stroke();
+  // sweep: ping-pong; speed picks up with energy
+  const speed = (idle ? 6 : 10 + energy*22);
+  kittSweep += kittDir * speed * 0.016;
+  if (kittSweep > KITT_N-1) { kittSweep = KITT_N-1; kittDir = -1; }
+  if (kittSweep < 0) { kittSweep = 0; kittDir = 1; }
+  for (let i=0;i<KITT_N;i++) {
+    const d = Math.abs(i - kittSweep);
+    const trail = Math.max(0, 1 - d/6);
+    const target = Math.min(1, trail*(0.55 + energy*0.8) + energy*0.35 + (idle?0.02:0));
+    kittE[i] = lerp(kittE[i], target, target > kittE[i] ? 0.6 : 0.16); // snap up, glow fade
+  }
+  for (let r=0;r<ROWS;r++) {
+    const y = Y0 + r*(segH+VGAP);
+    for (let i=0;i<KITT_N;i++) {
+      const e = kittE[i];
+      const x = X0 + i*(segW+GAP);
+      ctx.fillStyle = "rgba(120,20,24,0.18)"; // dim LED housing
+      roundRect(x, y, segW, segH, 3); ctx.fill();
+      if (e > 0.03) {
+        const rr = Math.round(190 + 60*e);           // red core
+        const gg = Math.round(24 + 140*Math.max(0, e-0.45)); // amber falloff
+        ctx.fillStyle = `rgba(${rr},${gg},30,${0.25 + 0.75*e})`;
+        roundRect(x, y, segW, segH, 3); ctx.fill();
+        if (e > 0.5) { // hot glow on bright segments
+          ctx.fillStyle = `rgba(255,${Math.round(90+80*(e-0.5))},60,${(e-0.5)*0.9})`;
+          roundRect(x+2, y+2, segW-4, segH-4, 2); ctx.fill();
+        }
+      }
     }
   }
 }
@@ -213,7 +221,8 @@ document.querySelectorAll(".theme-btn").forEach(b => b.addEventListener("click",
 }));
 
 // ---------- audio: capture + playback + energy -------------------------------
-let ws = null, audioCtx = null, workletNode = null, playQueue = [];
+let ws = null, connecting = false; // singleton: never two sockets rendering twice
+let audioCtx = null, workletNode = null, playQueue = [];
 let mediaStream = null, analyser = null, playSrcGain = null, muteGain = null;
 
 async function ensureAudio() {
@@ -308,6 +317,9 @@ function log(cls, text) {
 }
 
 async function connect() {
+  if (ws && ws.readyState === 1) return ws; // already connected
+  if (connecting) return ws;                // connect() already in flight
+  connecting = true;
   await ensureAudio();
   ws = new WebSocket(`${location.protocol==="https:"?"wss":"ws"}://${location.host}/ws`);
   ws.binaryType = "arraybuffer";
@@ -351,7 +363,11 @@ async function connect() {
         log("sys", "⚠️ " + m.message); break;
     }
   };
-  ws.onclose = () => { document.getElementById("ptt").disabled = true; };
+  ws.onclose = () => {
+    document.getElementById("ptt").disabled = true;
+    connecting = false;
+  };
+  return ws;
 }
 let partialEl = null;
 function showPartial(text) {
@@ -437,6 +453,7 @@ async function sendText() {
 textBtn.addEventListener("click", sendText);
 textIn.addEventListener("keydown", (e) => { if (e.key === "Enter") sendText(); });
 
+document.getElementById("ver").textContent = "v0.3";
 connect();
 </script>
 </body>
