@@ -72,6 +72,28 @@ def _remember(entry: dict) -> None:
         f.write(json.dumps(entry) + "\n")
 
 
+@app.get("/auditions/manifest.json")
+async def auditions_manifest():
+    """Voice audition manifest (data/auditions/manifest.json)."""
+    from fastapi.responses import JSONResponse
+    from pathlib import Path
+    p = Path(HERE / "data" / "auditions" / "manifest.json")
+    if p.exists():
+        return JSONResponse(json.loads(p.read_text()))
+    return JSONResponse([])
+
+@app.get("/auditions/{name}.wav")
+async def audition_wav(name: str):
+    """Serve one audition wav (name is [a-z0-9_] only — no traversal)."""
+    from fastapi.responses import Response
+    import re as _re
+    if not _re.fullmatch(r"[a-z0-9_]+", name):
+        return Response(status_code=404)
+    path = HERE / "data" / "auditions" / f"{name}.wav"
+    if not path.exists():
+        return Response(status_code=404)
+    return Response(content=path.read_bytes(), media_type="audio/wav")
+
 @app.get("/healthz")
 def healthz():
     return JSONResponse({"ok": True, "service": "hal", "version": "0.3.2",
