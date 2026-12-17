@@ -13,6 +13,10 @@ read at call time, never hardcoded. Gateway token likewise from openclaw.json.
 from __future__ import annotations
 
 import asyncio
+import base64
+import re
+import uuid
+from collections import OrderedDict
 import json
 import logging
 import os
@@ -21,19 +25,21 @@ from typing import AsyncIterator
 
 import httpx
 
-_CFG = Path("/root/.openclaw/openclaw.json")
+_CFG = Path(os.environ.get("OPENCLAW_CONFIG", "/root/.openclaw/openclaw.json"))
 _ENV = Path("/root/.openclaw/workspace/.env")
 
 logger = logging.getLogger("hal.brain")
 
-FAST_MODEL = "GLM-5.3-Flash"
-FAST_BASE = "https://litellm.cmaclab.com/v1"
+# Built-in brain LLM: any OpenAI-compatible endpoint. Defaults are the original
+# author's; set HAL_LLM_BASE / HAL_LLM_MODEL / HAL_LLM_KEY to use your own.
+FAST_MODEL = os.environ.get("HAL_LLM_MODEL", "GLM-5.3-Flash")
+FAST_BASE = os.environ.get("HAL_LLM_BASE", "https://litellm.cmaclab.com/v1")
 ESCALATION_MODEL = "ergo"  # Amazon's agentic reasoner: thinks on a separate
 # channel (reasoning_content), speaks only in content — no TTS leakage.
 AGENT_FLAG = "AGENT:"  # fast model emits this prefix when tools are needed
 
 SYSTEM_FAST = (
-    "You are H.A.L., a voice-first assistant. Reply conversationally in 2-4 "
+    "You are {name}, a voice-first assistant. Reply conversationally in 2-4 "
     "short sentences unless asked for detail. No markdown, no emoji, plain "
     "spoken prose — this text is read aloud. "
     "If and only if the request needs real capabilities you do not have "
@@ -43,10 +49,22 @@ SYSTEM_FAST = (
 )
 
 SYSTEM_VOICE = (
-    "You are H.A.L., a voice-first assistant. Reply conversationally in 2-4 "
+    "You are {name}, a voice-first assistant. Reply conversationally in 2-4 "
     "short sentences unless asked for detail. No markdown, no emoji, plain "
     "spoken prose — this text is read aloud."
 )
+
+# Name the assistant uses for itself, per voice persona (spoken aloud by TTS).
+PERSONA_NAME = {"hal": "9000", "jarvis": "Iron", "kitt": "Knight"}
+
+
+def _identity(prompt: str, persona: str | None) -> str:
+    """Fill in the assistant's name so each persona calls itself by its own name."""
+    name = PERSONA_NAME.get(persona or "hal", PERSONA_NAME["hal"])
+    return (prompt.replace("{name}", name)
+            + f" Your name is {name}; always refer to yourself as {name} and"
+              " never claim to be any other assistant.")
+
 
 # Reply style per voice persona (client pairs persona with visual theme).
 PERSONA_STYLE = {
@@ -77,8 +95,9 @@ def _env_key(name: str) -> str | None:
 def _fast_key() -> str | None:
     """cmaclab key: env override first, then openclaw.json litellm provider
     (the authoritative source on this box; .env does not hold it)."""
-    if os.environ.get("CMACLAB_API_KEY"):
-        return os.environ["CMACLAB_API_KEY"]
+    for var in ("HAL_LLM_KEY", "CMACLAB_API_KEY"):
+        if os.environ.get(var):
+            return os.environ[var]
     try:
         cfg = json.loads(_CFG.read_text())
         return cfg["models"]["providers"]["litellm"]["apiKey"]
@@ -94,8 +113,14 @@ def _gateway_token() -> str:
     tok = os.environ.get("OPENCLAW_GATEWAY_TOKEN")
     if tok:
         return tok
-    cfg = json.loads(_CFG.read_text())
-    return cfg["gateway"]["auth"]["token"]
+    try:
+        cfg = json.loads(_CFG.read_text())
+        return cfg["gateway"]["auth"]["token"]
+    except Exception as e:
+        raise RuntimeError(
+            "no OpenClaw gateway token: set OPENCLAW_GATEWAY_TOKEN "
+            f"(and OPENCLAW_GATEWAY_URL), or OPENCLAW_CONFIG to your openclaw.json ({e})"
+        ) from e
 
 
 def _messages_with(text: str, system: str, history: list[dict] | None = None) -> list[dict]:
@@ -134,9 +159,94 @@ async def _stream_model(base: str, key: str, model: str, text: str,
                     yield piece
 
 
+
+# --- images returned by the agent --------------------------------------------
+# The gateway's /v1/chat/completions message may carry images inline (content
+# parts or markdown data URLs). They must never reach TTS (a base64 blob would
+# be read aloud) and are too big for a WebSocket frame, so they are parked here
+# and served over HTTPS at /media/<id>.
+MEDIA: "OrderedDict[str, tuple[str, bytes]]" = OrderedDict()
+_MEDIA_CAP = 16
+_MAX_IMAGE_BYTES = 12 * 1024 * 1024
+_MD_IMG = re.compile(r"!\[[^\]]*\]\(\s*<?([^)\s>]+)>?[^)]*\)")
+_DATA_URL = re.compile(r"^data:(image/[\w.+-]+);base64,(.+)$", re.S)
+
+
+def store_image(mime: str, data: bytes) -> str:
+    mid = uuid.uuid4().hex
+    MEDIA[mid] = (mime, data)
+    while len(MEDIA) > _MEDIA_CAP:
+        MEDIA.popitem(last=False)
+    return mid
+
+
+def _image_from_ref(ref: str, fetch) -> tuple[str, bytes] | None:
+    """Resolve a data: URL (or a gateway-hosted URL via `fetch`) to (mime, bytes)."""
+    ref = (ref or "").strip()
+    m = _DATA_URL.match(ref)
+    try:
+        if m:
+            data = base64.b64decode(m.group(2), validate=False)
+            return (m.group(1), data) if 0 < len(data) <= _MAX_IMAGE_BYTES else None
+        if fetch and (ref.startswith("/") or ref.startswith(_gateway_base())):
+            return fetch(ref)
+    except Exception:
+        logger.warning("could not load agent image", exc_info=True)
+    return None
+
+
+def split_message(message: dict, fetch=None) -> tuple[str, list[tuple[str, bytes]]]:
+    """Split a gateway chat message into (speakable text, [(mime, bytes), ...])."""
+    content = message.get("content")
+    images: list[tuple[str, bytes]] = []
+    texts: list[str] = []
+
+    def add(img):
+        if img:
+            images.append(img)
+
+    if isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind in ("text", "output_text"):
+                texts.append(part.get("text") or "")
+                continue
+            ref = part.get("image_url") or part.get("url")
+            if isinstance(ref, dict):
+                ref = ref.get("url")
+            if isinstance(ref, str):
+                add(_image_from_ref(ref, fetch))
+                continue
+            src = part.get("source") if isinstance(part.get("source"), dict) else part
+            b64 = src.get("b64_json") or src.get("data")
+            if isinstance(b64, str):
+                mime = src.get("media_type") or src.get("mime_type") or "image/png"
+                try:
+                    add((mime, base64.b64decode(b64)))
+                except Exception:
+                    logger.warning("bad base64 image part")
+                continue
+            logger.warning("unhandled content part type=%r keys=%s", kind, sorted(part))
+        text = "\n".join(t for t in texts if t)
+    else:
+        text = content if isinstance(content, str) else ""
+
+    # markdown images inside the text: load them, then strip them from speech
+    for m in _MD_IMG.finditer(text):
+        add(_image_from_ref(m.group(1), fetch))
+    text = _MD_IMG.sub("", text)
+    text = re.sub(r"data:image/[\w.+-]+;base64,[A-Za-z0-9+/=\s]+", "", text).strip()
+    if images and not text:
+        text = "Here is the image."
+    return text, images
+
+
 async def _openclaw_direct(text: str, persona: str | None = None,
                            history: list[dict] | None = None,
-                           session_key: str | None = None) -> str:
+                           session_key: str | None = None,
+                           images: list | None = None) -> str:
     """openclaw backend: every voice/typed turn IS an OpenClaw agent turn.
 
     Runs in the gateway agent with full tools + memory, landing in a persistent
@@ -144,14 +254,23 @@ async def _openclaw_direct(text: str, persona: str | None = None,
     from the web UI, Telegram, or any other client. Persona style rides on top;
     skill/tool chatter never reaches TTS (non-streaming surface).
     """
-    system = SYSTEM_VOICE + (f"\n{PERSONA_STYLE[persona]}"
+    system = _identity(SYSTEM_VOICE, persona) + (f"\n{PERSONA_STYLE[persona]}"
                              if persona in PERSONA_STYLE else "")
     headers = {"Authorization": f"Bearer {_gateway_token()}"}
     if session_key:
         headers["x-openclaw-session-key"] = session_key
 
-    def _call() -> str:
+    def _call() -> tuple[str, list]:
         with httpx.Client(timeout=180) as client:
+            def fetch(ref: str):
+                url = ref if ref.startswith("http") else _gateway_base() + ref
+                resp = client.get(url, headers={"Authorization": headers["Authorization"]})
+                resp.raise_for_status()
+                mime = resp.headers.get("content-type", "image/png").split(";")[0]
+                if len(resp.content) > _MAX_IMAGE_BYTES or not mime.startswith("image/"):
+                    return None
+                return mime, resp.content
+
             r = client.post(
                 f"{_gateway_base()}/v1/chat/completions",
                 headers=headers,
@@ -163,16 +282,21 @@ async def _openclaw_direct(text: str, persona: str | None = None,
             )
             r.raise_for_status()
             data = r.json()
-        return (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+            message = (data.get("choices") or [{}])[0].get("message", {})
+            return split_message(message, fetch)
 
-    return await asyncio.to_thread(_call)
+    reply, found = await asyncio.to_thread(_call)
+    if images is not None:
+        images.extend(found)
+    return reply.strip()
 
 
 async def stream_reply(text: str, history: list[dict] | None = None,
                        persona: str | None = None,
                        backend: str = "builtin",
-                       session_key: str | None = None) -> AsyncIterator[str]:
-    """Yield reply deltas.
+                       session_key: str | None = None,
+                       images: list | None = None) -> AsyncIterator[str]:
+    """Yield reply deltas. Images the agent returns are appended to `images`.
 
     backend="openclaw": every turn is a real OpenClaw agent turn in the routed
     session — the full answer arrives as one piece (non-streaming: tool chatter
@@ -185,7 +309,7 @@ async def stream_reply(text: str, history: list[dict] | None = None,
     speak a short acknowledgement), then the final answer as one piece."""
     if backend == "openclaw":
         yield "AGENT_WAIT"
-        yield await _openclaw_direct(text, persona, history, session_key)
+        yield await _openclaw_direct(text, persona, history, session_key, images)
         return
 
     fast_key = _fast_key()
@@ -197,7 +321,7 @@ async def stream_reply(text: str, history: list[dict] | None = None,
 
     buf = ""
     agent_mode = None  # None = undecided, True/False once known
-    system = SYSTEM_FAST + (f"\n{PERSONA_STYLE[persona]}"
+    system = _identity(SYSTEM_FAST, persona) + (f"\n{PERSONA_STYLE[persona]}"
                             if persona in PERSONA_STYLE else "")
     async for piece in _stream_model(FAST_BASE, fast_key, FAST_MODEL, text, system, history):
         if agent_mode is False:
@@ -237,7 +361,7 @@ async def _agent_reply_full(text: str, persona: str | None = None,
     tool-chatter-style leakage can never reach TTS. Falls back to the gateway
     agent (openclaw/main, full tools) when ergo is unreachable/empty.
     """
-    system = SYSTEM_VOICE + (f"\n{PERSONA_STYLE[persona]}"
+    system = _identity(SYSTEM_VOICE, persona) + (f"\n{PERSONA_STYLE[persona]}"
                              if persona in PERSONA_STYLE else "")
 
     def _ergo() -> str:

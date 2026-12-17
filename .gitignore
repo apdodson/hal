@@ -4,3 +4,5 @@ data/sessions.jsonl
 __pycache__/
 *.pyc
 data/certs/
+data/media/
+hal.env

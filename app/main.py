@@ -26,7 +26,7 @@ from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 
-from .brain import stream_reply
+from .brain import MEDIA, stream_reply, store_image
 from .stt import Transcriber
 from .tts import Speaker
 
@@ -95,6 +95,25 @@ async def audition_wav(name: str):
         return Response(status_code=404)
     return Response(content=path.read_bytes(), media_type="audio/wav")
 
+# Drop folder for images the agent generates asynchronously (the gateway never
+# pushes those into HAL's turn). Any new image file appearing here while a client
+# is connected is sent to that client. Override with HAL_MEDIA_DIR.
+MEDIA_DIR = Path(os.environ.get("HAL_MEDIA_DIR", str(HERE / "data" / "media")))
+MEDIA_EXT = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+             ".webp": "image/webp", ".gif": "image/gif"}
+MEDIA_MAX_BYTES = 12 * 1024 * 1024
+
+
+@app.get("/media/{mid}")
+async def media(mid: str):
+    """Serve an image the agent produced (id is an unguessable uuid; tailnet-only)."""
+    from fastapi.responses import Response
+    import re as _re
+    item = MEDIA.get(mid) if _re.fullmatch(r"[0-9a-f]{32}", mid) else None
+    if not item:
+        return Response(status_code=404)
+    return Response(content=item[1], media_type=item[0])
+
 @app.get("/healthz")
 def healthz():
     return JSONResponse({"ok": True, "service": "hal", "version": "0.3.3",
@@ -138,8 +157,44 @@ async def ws_endpoint(ws: WebSocket):
     backend = os.environ.get("HAL_BACKEND", "builtin")  # builtin | openclaw
     session_key = os.environ.get("HAL_SESSION_KEY", "")  # e.g. agent:main:hal-voice
 
+    async def watch_media() -> None:
+        """Announce image files that appear in MEDIA_DIR after this client connected."""
+        MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        started = time.time() - 1
+        sizes: dict[Path, int] = {}      # last seen size: a file is ready once it stops growing
+        done: set[Path] = set()
+        while True:
+            await asyncio.sleep(1.0)
+            try:
+                for p in MEDIA_DIR.iterdir():
+                    ext = p.suffix.lower()
+                    if (ext not in MEDIA_EXT or p in done or p.is_symlink()
+                            or not p.is_file()):
+                        continue
+                    st = p.stat()
+                    if st.st_mtime < started:
+                        continue
+                    if sizes.get(p) != st.st_size:
+                        sizes[p] = st.st_size
+                        continue
+                    done.add(p)
+                    if st.st_size == 0 or st.st_size > MEDIA_MAX_BYTES:
+                        logger.warning("skipping media file %s (%d bytes)", p.name, st.st_size)
+                        continue
+                    mid = store_image(MEDIA_EXT[ext], p.read_bytes())
+                    await ws.send_json({"type": "image", "id": mid, "mime": MEDIA_EXT[ext],
+                                        "url": f"/media/{mid}", "bytes": st.st_size})
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("media watcher stopped")
+                return
+
+    media_task = asyncio.ensure_future(watch_media())
+
     async def _cancel_turn() -> None:
         nonlocal turn_task
+        media_task.cancel()
         if turn_task and not turn_task.done():
             turn_task.cancel()
             try:
@@ -187,9 +242,11 @@ async def ws_endpoint(ws: WebSocket):
         # to CONVO above, so slicing [-HISTORY_CAP:] made the brain receive the
         # turn twice (history[-1] + text) — the "your message arrived twice" bug.
         history = CONVO[-HISTORY_CAP-1:-1]
+        images: list = []
         async for piece in stream_reply(text, history, persona,
                                         backend=backend,
-                                        session_key=session_key):
+                                        session_key=session_key,
+                                        images=images):
             if piece == "AGENT_WAIT":
                 await ws.send_json({"type": "reply", "index": chunk_i, "text": "One moment."})
                 pcm = await speaker.synthesize("One moment.", persona)
@@ -228,6 +285,10 @@ async def ws_endpoint(ws: WebSocket):
                                     "think_ms": think_ms, "first_audio_ms": first_audio_ms})
             await ws.send_json({"type": "reply", "index": chunk_i, "text": buf})
             await ws.send_bytes(pcm)
+        for mime, data in images:
+            mid = store_image(mime, data)
+            await ws.send_json({"type": "image", "id": mid, "mime": mime,
+                                "url": f"/media/{mid}", "bytes": len(data)})
         _remember({"ts": time.time(), "source": "voice", "assistant": full_reply})
         CONVO.append({"role": "assistant", "content": full_reply})
         state = "idle"

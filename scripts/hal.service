@@ -3,6 +3,7 @@ Description=H.A.L. voice client (tailnet-only)
 After=network.target
 
 [Service]
+# Adjust both paths if you install somewhere other than /opt/hal.
 ExecStart=/opt/hal/scripts/run.sh
 WorkingDirectory=/opt/hal
 Restart=on-failure
