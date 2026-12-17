@@ -270,13 +270,23 @@ async function startCapture() {
 }
 function handleMicFrame(m) {
   const f32full = (m && m.data instanceof Float32Array) ? m.data : (m instanceof Float32Array ? m : null);
-  if (!f32full) return;
+  if (!f32full || !f32full.length) return;
   const sr = (m && m.sr) ? m.sr : audioCtx.sampleRate;
-  const ratio = Math.max(1, Math.round(sr / 16000));
+  // Anti-aliased decimation to 16k: average each ratio-window instead of
+  // picking every Nth sample. Old rounded-index decimation broke on 44.1kHz
+  // devices (9% pitch stretch -> Whisper heard different words + aliasing).
   let f32 = f32full;
-  if (ratio > 1) {
-    const out = new Float32Array(Math.floor(f32.length / ratio));
-    for (let i=0;i<out.length;i++) out[i] = f32[i*ratio];
+  if (sr !== 16000) {
+    const ratio = sr / 16000;
+    const outN = Math.floor(f32full.length / ratio);
+    if (outN < 1) return;
+    const out = new Float32Array(outN);
+    for (let i=0;i<outN;i++) {
+      const s0 = i*ratio, s1 = Math.min(Math.ceil(s0+ratio), f32full.length);
+      let sum = 0, count = 0;
+      for (let j=Math.floor(s0); j<s1; j++){ sum += f32full[j]; count++; }
+      out[i] = count ? sum/count : 0;
+    }
     f32 = out;
   }
   // rms for mic level

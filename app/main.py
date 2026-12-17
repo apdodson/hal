@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import queue
 import time
 from pathlib import Path
@@ -30,6 +31,8 @@ from .tts import Speaker
 
 HERE = Path(__file__).resolve().parent.parent
 STATIC = HERE / "app" / "static"
+
+logger = logging.getLogger("hal")
 
 transcriber = Transcriber()
 speaker = Speaker()
@@ -188,12 +191,24 @@ async def ws_endpoint(ws: WebSocket):
 
     async def voice_turn() -> None:
         nonlocal state
-        text, stt_ms = await transcribe_turn()
-        if not text.strip():
+        try:
+            text, stt_ms = await transcribe_turn()
+            if not text.strip():
+                state = "idle"
+                await ws.send_json({"type": "state", "state": state})
+                return
+            await run_turn(text, stt_ms)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # never leave the client stuck in "listening" on a failed turn
+            logger.exception("voice_turn failed")
             state = "idle"
-            await ws.send_json({"type": "state", "state": state})
-            return
-        await run_turn(text, stt_ms)
+            try:
+                await ws.send_json({"type": "state", "state": state})
+                await ws.send_json({"type": "error", "message": f"turn failed: {e}"})
+            except Exception:
+                pass
 
     try:
         while True:
