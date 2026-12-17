@@ -97,7 +97,7 @@ async def audition_wav(name: str):
 
 @app.get("/healthz")
 def healthz():
-    return JSONResponse({"ok": True, "service": "hal", "version": "0.3.2",
+    return JSONResponse({"ok": True, "service": "hal", "version": "0.3.3",
                          "turns": len(CONVO)})
 
 
