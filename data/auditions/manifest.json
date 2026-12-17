@@ -38,5 +38,29 @@
  {
   "name": "kitt_us476",
   "file": "/auditions/kitt_us476.wav"
+ },
+ {
+  "name": "kitt_stage_us398",
+  "file": "/auditions/kitt_stage_us398.wav"
+ },
+ {
+  "name": "kitt_stage_us329",
+  "file": "/auditions/kitt_stage_us329.wav"
+ },
+ {
+  "name": "kitt_stage_us335",
+  "file": "/auditions/kitt_stage_us335.wav"
+ },
+ {
+  "name": "kitt_stage_us476",
+  "file": "/auditions/kitt_stage_us476.wav"
+ },
+ {
+  "name": "kitt_stage_ryan",
+  "file": "/auditions/kitt_stage_ryan.wav"
+ },
+ {
+  "name": "hal_final_us296",
+  "file": "/auditions/hal_final_us296.wav"
  }
 ]

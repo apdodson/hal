@@ -24,8 +24,10 @@ _VOICES_DIR = _HERE / "data" / "voices"
 
 PERSONAS: dict[str, dict] = {
     "hal": {
-        # norman: deep male US voice (lessac is female — wrong for HAL 9000)
-        "voice": "en_US-norman-medium",
+        # libritts_r speaker 296 (user-picked from audition sweep): deep male US,
+        # calm and even — closest to the Douglas Rain profile of the auditioned pool
+        "voice": "en_US-libritts_r-medium",
+        "speaker_id": "296",
         # slower, flat, intimate; measured pauses
         "length_scale": 1.18, "noise_scale": 0.45, "noise_w_scale": 0.4,
         "sentence_silence": 0.55,
@@ -61,7 +63,6 @@ def _get_voice(persona: str):
             raise RuntimeError(f"piper voice missing: {path}. Run scripts/setup_voice.sh")
         _VOICE_CACHE[persona] = PiperVoice.load(str(path))
     return _VOICE_CACHE[persona]
-
 
 def _resample_16k(pcm_s16le: bytes, sr_in: int, sr_out: int = 16000) -> bytes:
     """High-quality resample (numpy linear interp) + edge fades.
@@ -111,7 +112,7 @@ def _character_pass(pcm: bytes, persona: str) -> bytes:
     if persona == "hal":
         # pitch down 3 semitones via resample (keeps duration: overlap Add-style
         # simple: resample then time-stretch back with linear interp)
-        factor = 2 ** (-3 / 12)  # 0.841
+        factor = 2 ** (-1 / 12)  # us296 is already deep (91Hz): -1st only
         idx = np.arange(0, len(x), factor)
         shifted = np.interp(idx, np.arange(len(x)), x).astype(np.float32)
         # time-compress back to original length (tempo change, pitch stays low)
@@ -154,6 +155,14 @@ def _synth_sync(text: str, persona: str) -> bytes:
         noise_w_scale=spec["noise_w_scale"],
         sentence_silence=spec["sentence_silence"],
     )
+    if spec.get("speaker_id"):
+        cfg = SynthesisConfig(
+            length_scale=spec["length_scale"],
+            noise_scale=spec["noise_scale"],
+            noise_w_scale=spec["noise_w_scale"],
+            sentence_silence=spec["sentence_silence"],
+            speaker_id=spec["speaker_id"],
+        )
     chunks = list(voice.synthesize(text.strip(), syn_config=cfg))
     if not chunks:
         return b""
