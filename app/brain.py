@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 from typing import AsyncIterator
@@ -23,8 +24,12 @@ import httpx
 _CFG = Path("/root/.openclaw/openclaw.json")
 _ENV = Path("/root/.openclaw/workspace/.env")
 
+logger = logging.getLogger("hal.brain")
+
 FAST_MODEL = "GLM-5.3-Flash"
 FAST_BASE = "https://litellm.cmaclab.com/v1"
+ESCALATION_MODEL = "ergo"  # Amazon's agentic reasoner: thinks on a separate
+# channel (reasoning_content), speaks only in content — no TTS leakage.
 AGENT_FLAG = "AGENT:"  # fast model emits this prefix when tools are needed
 
 SYSTEM_FAST = (
@@ -141,9 +146,9 @@ async def stream_reply(text: str, history: list[dict] | None = None,
     content does not)."""
     fast_key = _fast_key()
     if not fast_key:
-        # no fast path configured: straight to the agent
+        # no fast path configured: straight to the escalation brain
         yield "AGENT_WAIT"
-        yield await _agent_reply_full(text)
+        yield await _agent_reply_full(text, persona, history)
         return
 
     buf = ""
@@ -175,26 +180,56 @@ async def stream_reply(text: str, history: list[dict] | None = None,
     if agent_mode is True:
         request = buf.lstrip()[len(AGENT_FLAG):].strip() or text
         yield "AGENT_WAIT"
-        yield await _agent_reply_full(request, persona)
+        yield await _agent_reply_full(request, persona, history)
 
 
-async def _agent_reply_full(text: str, persona: str | None = None) -> str:
+async def _agent_reply_full(text: str, persona: str | None = None,
+                            history: list[dict] | None = None) -> str:
+    """Escalation brain: ergo on cmaclab (agentic reasoner).
+
+    Two-stage answer: ergo reasons (reasoning_content, discarded) then answers
+    (content). Non-streaming here: the full content arrives as one piece, so
+    tool-chatter-style leakage can never reach TTS. Falls back to the gateway
+    agent (openclaw/main, full tools) when ergo is unreachable/empty.
+    """
     system = SYSTEM_VOICE + (f"\n{PERSONA_STYLE[persona]}"
                              if persona in PERSONA_STYLE else "")
-    """Full gateway agent turn (tools allowed), returns only the final spoken
-    answer — non-streaming so intermediate tool chatter never reaches TTS."""
-    def _call() -> str:
-        with httpx.Client(timeout=180) as client:
+
+    def _ergo() -> str:
+        with httpx.Client(timeout=90) as client:
             r = client.post(
-                f"{_gateway_base()}/v1/chat/completions",
-                headers={"Authorization": f"Bearer {_gateway_token()}"},
-                json={"model": "openclaw/main", "messages": _messages_with(text, system, history)},
+                f"{FAST_BASE}/chat/completions",
+                headers={"Authorization": f"Bearer {_fast_key()}"},
+                json={"model": ESCALATION_MODEL,
+                      "messages": _messages_with(text, system, history),
+                      "max_tokens": 900},
             )
             r.raise_for_status()
             data = r.json()
         return (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
 
-    return await asyncio.to_thread(_call)
+    def _gateway() -> str:
+        with httpx.Client(timeout=180) as client:
+            r = client.post(
+                f"{_gateway_base()}/v1/chat/completions",
+                headers={"Authorization": f"Bearer {_gateway_token()}"},
+                json={"model": "openclaw/main",
+                      "messages": _messages_with(text, system, history)},
+            )
+            r.raise_for_status()
+            data = r.json()
+        return (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+
+    try:
+        reply = await asyncio.to_thread(_ergo)
+        if reply:
+            # ergo has no tools: it hands real-capability requests back
+            if reply.lstrip().upper().startswith(AGENT_FLAG):
+                return await asyncio.to_thread(_gateway)
+            return reply
+    except Exception:
+        logger.warning("ergo escalation failed; falling back to gateway agent", exc_info=True)
+    return await asyncio.to_thread(_gateway)
 
 
 async def generate_reply(text: str) -> str:
