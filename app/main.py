@@ -37,7 +37,7 @@ logger = logging.getLogger("hal")
 transcriber = Transcriber()
 speaker = Speaker()
 
-app = FastAPI(title="HAL", version="0.2.1")
+app = FastAPI(title="HAL", version="0.3.2")
 
 SESSION_LOG_PATH = HERE / "data" / "sessions.jsonl"
 SESSION_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -71,7 +71,7 @@ def _remember(entry: dict) -> None:
 
 @app.get("/healthz")
 def healthz():
-    return JSONResponse({"ok": True, "service": "hal", "version": "0.2.1",
+    return JSONResponse({"ok": True, "service": "hal", "version": "0.3.2",
                          "turns": len(CONVO)})
 
 
