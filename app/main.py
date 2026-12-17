@@ -157,7 +157,10 @@ async def ws_endpoint(ws: WebSocket):
         buf = ""
         full_reply = ""
         import re
-        history = CONVO[-HISTORY_CAP:]
+        # history EXCLUDES the live text: the user message is already appended
+        # to CONVO above, so slicing [-HISTORY_CAP:] made the brain receive the
+        # turn twice (history[-1] + text) — the "your message arrived twice" bug.
+        history = CONVO[-HISTORY_CAP-1:-1]
         async for piece in stream_reply(text, history, persona):
             if piece == "AGENT_WAIT":
                 await ws.send_json({"type": "reply", "index": chunk_i, "text": "One moment."})
