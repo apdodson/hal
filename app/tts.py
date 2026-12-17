@@ -24,7 +24,8 @@ _VOICES_DIR = _HERE / "data" / "voices"
 
 PERSONAS: dict[str, dict] = {
     "hal": {
-        "voice": "en_US-lessac-medium",
+        # norman: deep male US voice (lessac is female — wrong for HAL 9000)
+        "voice": "en_US-norman-medium",
         # slower, flat, intimate; measured pauses
         "length_scale": 1.18, "noise_scale": 0.45, "noise_w_scale": 0.4,
         "sentence_silence": 0.55,
@@ -58,23 +59,34 @@ def _get_voice(persona: str):
 
 
 def _resample_16k(pcm_s16le: bytes, sr_in: int, sr_out: int = 16000) -> bytes:
+    """High-quality resample (numpy linear interp) + edge fades.
+
+    The old per-sample struct loop was slow AND produced boundary clicks;
+    fades kill the last crackle source at sentence-chunk boundaries.
+    """
     if sr_in == sr_out or not pcm_s16le:
         return pcm_s16le
+    import numpy as np
     n = len(pcm_s16le) // 2
     if n == 0:
         return b""
-    samples = struct.unpack(f"<{n}h", pcm_s16le)
+    samples = np.frombuffer(pcm_s16le[: n * 2], dtype=np.int16).astype(np.float64)
     ratio = sr_in / sr_out
     out_n = int(n / ratio)
-    out = bytearray()
-    for i in range(out_n):
-        pos = i * ratio
-        i0 = int(pos)
-        i1 = min(i0 + 1, n - 1)
-        frac = pos - i0
-        v = int(samples[i0] * (1 - frac) + samples[i1] * frac)
-        out += struct.pack("<h", max(-32768, min(32767, v)))
-    return bytes(out)
+    if out_n <= 0:
+        return b""
+    pos = np.arange(out_n) * ratio
+    i0 = np.floor(pos).astype(int)
+    i1 = np.minimum(i0 + 1, n - 1)
+    frac = pos - i0
+    out = samples[i0] * (1 - frac) + samples[i1] * frac
+    # 2ms fade in/out per buffer: kills clicks when buffers butt together
+    fade = min(out_n, int(sr_out * 0.002))
+    if fade > 1:
+        ramp = np.linspace(0.0, 1.0, fade)
+        out[:fade] *= ramp
+        out[-fade:] *= ramp[::-1]
+    return np.clip(out, -32768, 32767).astype(np.int16).tobytes()
 
 
 def _synth_sync(text: str, persona: str) -> bytes:

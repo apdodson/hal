@@ -218,8 +218,9 @@ let mediaStream = null, analyser = null, playSrcGain = null, muteGain = null;
 
 async function ensureAudio() {
   if (audioCtx) return;
-  try { audioCtx = new AudioContext({ sampleRate: 16000 }); }
-  catch (e) { audioCtx = new AudioContext(); } // some mobile browsers reject rate hints
+  // no sampleRate hint: forcing 16k on devices whose output runs at 44.1/48k
+  // caused crackle/distortion; WebAudio resamples correctly on its own
+  audioCtx = new AudioContext();
   try { await audioCtx.audioWorklet.addModule("/static/worklet.js"); }
   catch (e) { console.warn("worklet unavailable, will use ScriptProcessor", e); }
   playSrcGain = audioCtx.createGain();
@@ -289,6 +290,7 @@ function handleMicFrame(m) {
 
 // ---------- websocket protocol ----------------------------------------------
 const transcriptEl = document.getElementById("transcript");
+const seenReplies = new Set(); // (index|text) pairs already rendered
 function log(cls, text) {
   const d = document.createElement("div");
   d.className = cls; d.textContent = text;
@@ -322,6 +324,10 @@ async function connect() {
       case "transcript":
         clearPartial(); log("you", "🧑 " + m.text); break;
       case "reply":
+        // de-dup: server can re-send a sentence index after an internal retry;
+        // keep only the first copy of each (index, text) in the transcript
+        if (seenReplies.has(m.index + "|" + m.text)) break;
+        seenReplies.add(m.index + "|" + m.text);
         log("hal", "🤖 " + m.text);
         break;
       case "latency":
@@ -357,6 +363,7 @@ function pump() {
     const i16 = new Int16Array(buf);
     const f32 = new Float32Array(i16.length);
     for (let i=0;i<i16.length;i++) f32[i] = i16[i]/32768;
+    // create buffer at context rate — WebAudio resamples from 16000 itself
     const ab = audioCtx.createBuffer(1, f32.length, 16000);
     ab.copyToChannel(f32, 0);
     const src = audioCtx.createBufferSource();
@@ -414,7 +421,7 @@ async function sendText() {
   if (!t) return;
   textIn.value = "";
   if (!ws || ws.readyState !== 1) await connect();
-  log("you", "🧑 " + t);
+  // no local log: the server echoes a transcript event (single render)
   ws.send(JSON.stringify({type:"text", text: t}));
 }
 textBtn.addEventListener("click", sendText);
