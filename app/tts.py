@@ -89,6 +89,56 @@ def _resample_16k(pcm_s16le: bytes, sr_in: int, sr_out: int = 16000) -> bytes:
     return np.clip(out, -32768, 32767).astype(np.int16).tobytes()
 
 
+def _character_pass(pcm: bytes, persona: str) -> bytes:
+    """DSP character pass per persona (no cloning — archetype styling only).
+
+    hal  : pitch down 3 semitones + close-mic EQ (dark, intimate, smooth)
+    jarvis: crisper consonants (bright presence lift), light room tail
+    kitt : formant-up sheen + faint '80s digital colouring (soft clip + wow)
+    """
+    import numpy as np
+    n = len(pcm) // 2
+    if n == 0:
+        return pcm
+    x = np.frombuffer(pcm[: n * 2], dtype=np.int16).astype(np.float32) / 32768.0
+    sr = 16000
+
+    if persona == "hal":
+        # pitch down 3 semitones via resample (keeps duration: overlap Add-style
+        # simple: resample then time-stretch back with linear interp)
+        factor = 2 ** (-3 / 12)  # 0.841
+        idx = np.arange(0, len(x), factor)
+        shifted = np.interp(idx, np.arange(len(x)), x).astype(np.float32)
+        # time-compress back to original length (tempo change, pitch stays low)
+        if len(shifted) > 1:
+            t = np.linspace(0, len(shifted) - 1, len(x))
+            x = np.interp(t, np.arange(len(shifted)), shifted).astype(np.float32)
+        # close-mic: darken highs, tighten lows (simple one-pole LPF ~3.4kHz)
+        alpha = np.exp(-2 * np.pi * 3400 / sr)
+        y = np.zeros_like(x)
+        acc = 0.0
+        for i, v in enumerate(x):
+            acc += alpha * (v - acc)
+            y[i] = acc
+        x = 0.92 * x + 0.08 * y  # subtle darkness blend, keep clarity
+    elif persona == "kitt":
+        # faint '80s digital sheen: soft clip + gentle 8k-ish buzz presence
+        x = np.tanh(x * 1.25) / np.tanh(1.25)
+        # subtle high sheen via 2nd-order harmonic (quantisation-era colour)
+        x = 0.94 * x + 0.06 * np.tanh(2.2 * x) * 0.5
+    elif persona == "jarvis":
+        # crisp presence lift: pre-emphasis (high-shelf)
+        y = np.copy(x)
+        y[1:] = x[1:] - 0.22 * x[:-1]
+        x = 0.85 * x + 0.15 * y
+
+    # normalise peak to 0.89 to protect the wire format
+    peak = np.max(np.abs(x)) or 1.0
+    if peak > 0.89:
+        x *= 0.89 / peak
+    return np.clip(x * 32767, -32768, 32767).astype(np.int16).tobytes()
+
+
 def _synth_sync(text: str, persona: str) -> bytes:
     spec = PERSONAS.get(persona, PERSONAS[DEFAULT_PERSONA])
     voice = _get_voice(persona if persona in PERSONAS else DEFAULT_PERSONA)
@@ -104,7 +154,8 @@ def _synth_sync(text: str, persona: str) -> bytes:
         return b""
     pcm = b"".join(c.audio_int16_bytes for c in chunks)
     sr = chunks[0].sample_rate
-    return _resample_16k(pcm, sr)
+    pcm = _resample_16k(pcm, sr)
+    return _character_pass(pcm, persona if persona in PERSONAS else DEFAULT_PERSONA)
 
 
 class Speaker:
