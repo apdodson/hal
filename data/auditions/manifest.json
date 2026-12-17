@@ -1,0 +1,42 @@
+[
+ {
+  "name": "current_hal",
+  "file": "/auditions/current_hal.wav"
+ },
+ {
+  "name": "current_kitt",
+  "file": "/auditions/current_kitt.wav"
+ },
+ {
+  "name": "hal_us594",
+  "file": "/auditions/hal_us594.wav"
+ },
+ {
+  "name": "hal_us296",
+  "file": "/auditions/hal_us296.wav"
+ },
+ {
+  "name": "hal_us606",
+  "file": "/auditions/hal_us606.wav"
+ },
+ {
+  "name": "hal_us501",
+  "file": "/auditions/hal_us501.wav"
+ },
+ {
+  "name": "kitt_us398",
+  "file": "/auditions/kitt_us398.wav"
+ },
+ {
+  "name": "kitt_us329",
+  "file": "/auditions/kitt_us329.wav"
+ },
+ {
+  "name": "kitt_us335",
+  "file": "/auditions/kitt_us335.wav"
+ },
+ {
+  "name": "kitt_us476",
+  "file": "/auditions/kitt_us476.wav"
+ }
+]
