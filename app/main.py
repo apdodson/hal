@@ -75,6 +75,13 @@ def healthz():
                          "turns": len(CONVO)})
 
 
+@app.post("/reset")
+def reset_convo():
+    """Flush the shared conversation (voice+typed). Escalation-proof."""
+    CONVO.clear()
+    return JSONResponse({"ok": True, "turns": len(CONVO)})
+
+
 @app.get("/")
 def index():
     # no-cache: an old cached page renders every event twice (old JS + new JS
