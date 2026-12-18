@@ -189,8 +189,18 @@ def _synth_sync(text: str, persona: str) -> bytes:
     return _character_pass(pcm, persona if persona in PERSONAS else DEFAULT_PERSONA)
 
 
+_PHRASE_CACHE: dict[tuple[str, str], bytes] = {}   # short fixed phrases ("One moment.")
+
+
 class Speaker:
     async def synthesize(self, text: str, persona: str = DEFAULT_PERSONA) -> bytes:
         if not text.strip():
             return b""
-        return await asyncio.to_thread(_synth_sync, text, persona)
+        # short, repeated phrases (acknowledgements) are rendered once per persona
+        key = (persona, text.strip())
+        if len(key[1]) <= 40 and key in _PHRASE_CACHE:
+            return _PHRASE_CACHE[key]
+        pcm = await asyncio.to_thread(_synth_sync, text, persona)
+        if len(key[1]) <= 40 and len(_PHRASE_CACHE) < 64:
+            _PHRASE_CACHE[key] = pcm
+        return pcm

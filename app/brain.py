@@ -291,6 +291,25 @@ async def _openclaw_direct(text: str, persona: str | None = None,
     return reply.strip()
 
 
+# Seconds to wait for the agent before speaking "One moment." Quick answers skip
+# the acknowledgement entirely; slow ones get it without delaying the agent call.
+ACK_DELAY = float(os.environ.get("HAL_ACK_DELAY", "1.2"))
+
+
+async def _ack_then(coro) -> AsyncIterator[str]:
+    """Run the agent call immediately (concurrently with any spoken ack) and
+    yield AGENT_WAIT only if it is still running after ACK_DELAY seconds."""
+    task = asyncio.ensure_future(coro)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=ACK_DELAY)
+        if not done:
+            yield "AGENT_WAIT"
+        yield await task
+    finally:
+        if not task.done():
+            task.cancel()          # barge-in / disconnect: stop the agent call
+
+
 async def stream_reply(text: str, history: list[dict] | None = None,
                        persona: str | None = None,
                        backend: str = "builtin",
@@ -308,15 +327,15 @@ async def stream_reply(text: str, history: list[dict] | None = None,
     Escalation protocol: yields the literal piece AGENT_WAIT first (caller may
     speak a short acknowledgement), then the final answer as one piece."""
     if backend == "openclaw":
-        yield "AGENT_WAIT"
-        yield await _openclaw_direct(text, persona, history, session_key, images)
+        async for piece in _ack_then(_openclaw_direct(text, persona, history, session_key, images)):
+            yield piece
         return
 
     fast_key = _fast_key()
     if not fast_key:
         # no fast path configured: straight to the escalation brain
-        yield "AGENT_WAIT"
-        yield await _agent_reply_full(text, persona, history, session_key)
+        async for piece in _ack_then(_agent_reply_full(text, persona, history, session_key)):
+            yield piece
         return
 
     buf = ""
@@ -347,8 +366,8 @@ async def stream_reply(text: str, history: list[dict] | None = None,
             yield buf
     if agent_mode is True:
         request = buf.lstrip()[len(AGENT_FLAG):].strip() or text
-        yield "AGENT_WAIT"
-        yield await _agent_reply_full(request, persona, history, session_key)
+        async for piece in _ack_then(_agent_reply_full(request, persona, history, session_key)):
+            yield piece
 
 
 async def _agent_reply_full(text: str, persona: str | None = None,

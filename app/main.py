@@ -206,6 +206,13 @@ async def ws_endpoint(ws: WebSocket):
     async def transcribe_turn() -> tuple[str, int]:
         t0 = time.perf_counter()
         chunks: list[bytes] = []
+        partial_task: asyncio.Task | None = None
+
+        async def _partial(snapshot: bytes) -> None:
+            text = await transcriber.transcribe(snapshot)
+            if text:
+                await ws.send_json({"type": "partial", "text": text})
+
         while True:
             try:
                 item = await asyncio.to_thread(audio_q.get, True, 0.1)
@@ -214,10 +221,13 @@ async def ws_endpoint(ws: WebSocket):
             if item is None:
                 break
             chunks.append(item)
-            if len(chunks) % 8 == 0:
-                text = await transcriber.transcribe(b"".join(chunks))
-                if text:
-                    await ws.send_json({"type": "partial", "text": text})
+            # Partials run in the background and never queue up: at most one in
+            # flight, so a long utterance no longer re-transcribes its whole
+            # buffer back-to-back, and the audio queue keeps draining.
+            if len(chunks) % 8 == 0 and (partial_task is None or partial_task.done()):
+                partial_task = asyncio.ensure_future(_partial(b"".join(chunks)))
+        if partial_task and not partial_task.done():
+            partial_task.cancel()      # the final pass supersedes it
         text = await transcriber.transcribe(b"".join(chunks))
         return text, int((time.perf_counter() - t0) * 1000)
 
@@ -260,7 +270,9 @@ async def ws_endpoint(ws: WebSocket):
                 await ws.send_json({"type": "state", "state": state})
                 await ws.send_json({"type": "reply_start"})
             while True:
-                m = re.search(r"^(.{40,}?[.!?])(\s|$)", buf, re.S)
+                # first sentence may be short so audio starts sooner
+                min_len = 12 if chunk_i == 0 else 40
+                m = re.search(r"^(.{%d,}?[.!?])(\s|$)" % min_len, buf, re.S)
                 if not m:
                     break
                 sent = m.group(1)
